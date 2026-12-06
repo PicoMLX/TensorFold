@@ -128,11 +128,14 @@ pub const Seen = struct {
     grammars: usize = 0, // grammars the shared compiler compiled (ends: the eos ids)
     tool_grammars: usize = 0, // grammars the required-call compiler compiled (ends: eos and the end of message)
     token_ids: []const u8 = "", // the tensorfold block's token_ids, as JSON, when the request asked for them
+    grammar: []const u8 = "", // the shared compiler's last grammar text
 };
 
 /// Grammars accepted as compiled, with no grammar library: the route attaches them, the script ignores them.
 const Grammars = struct {
     compiled: usize = 0,
+    text: [16384]u8 = undefined, // the last grammar's text, cut at the buffer
+    len: usize = 0,
     fn compiler(g: *Grammars) api.grammar.Compiler {
         var out: api.grammar.Compiler = undefined;
         out.h = g;
@@ -142,9 +145,11 @@ const Grammars = struct {
         out.f.close = free;
         return out;
     }
-    fn compile(ptr: *anyopaque, _: c_int, _: [*]const u8, _: usize, _: [*]u8, _: usize) callconv(.c) ?*anyopaque {
+    fn compile(ptr: *anyopaque, _: c_int, text: [*]const u8, len: usize, _: [*]u8, _: usize) callconv(.c) ?*anyopaque {
         const g: *Grammars = @ptrCast(@alignCast(ptr));
         g.compiled += 1;
+        g.len = @min(len, g.text.len);
+        @memcpy(g.text[0..g.len], text[0..g.len]);
         return ptr;
     }
     fn free(_: *anyopaque) callconv(.c) void {}
@@ -197,13 +202,18 @@ pub fn run(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
 }
 
 fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8, stream: bool, stride: usize, request: []const u8, chat_route: bool, lane: bool) !Seen {
+    return runModeBudget(a, kind, reply, extra, stream, stride, request, chat_route, lane, 0, false, null);
+}
+
+fn runModeBudget(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8, stream: bool, stride: usize, request: []const u8, chat_route: bool, lane: bool, default_budget: i64, enable_thinking: bool, body_override: ?json.Value) !Seen {
     var fx = try Fixture.init(a, kind);
     defer fx.deinit();
     var problem: []const u8 = "";
     const hf = try HfText.load(a, t.io, fx.path, null, a, &problem);
     defer hf.deinit();
     var script: Script = .{ .a = a, .reply = reply, .stride = stride, .lane = lane };
-    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false }, null);
+    var key: @import("ids.zig").Key = .of(@import("ids.zig").test_key_text);
+    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = enable_thinking, .use_drafts = false, .thinking_budget = default_budget, .tool_id_key = &key }, null);
     defer srv.deinit();
     var grammars: Grammars = .{};
     var tool_grammars: Grammars = .{};
@@ -216,11 +226,14 @@ fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
     defer if (comptime @hasField(Server, "tool_grammars")) {
         srv.tool_grammars = null;
     };
-    const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":256,{s},\"stream\":{s}{s}}}", .{ request, if (stream) "true" else "false", extra });
+    const input = if (body_override) |value| value else blk: {
+        const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":256,{s},\"stream\":{s}{s}}}", .{ request, if (stream) "true" else "false", extra });
+        break :blk (try json.parseText(a, body)).ok;
+    };
     var got: Got = .{ .a = a };
     var conn = try @import("http_conn.zig").Conn.init(a, -1, "fixture");
     defer conn.deinit();
-    openai.run(srv, a, got.out(), .{ .conn = &conn }, chat_route, (try json.parseText(a, body)).ok);
+    openai.run(srv, a, got.out(), .{ .conn = &conn }, chat_route, input);
     var reasoning: std.ArrayList(u8) = .empty;
     var content: std.ArrayList(u8) = .empty;
     var ids: std.ArrayList(u8) = .empty;
@@ -265,7 +278,7 @@ fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
         if (d.get("text")) |c| if (c == .string) try content.appendSlice(a, c.string);
         if (d.get("tool_calls")) |calls| if (calls == .array) for (calls.array) |call| try appendCall(a, call, &ids, &names, &arguments);
     }
-    return .{ .reasoning = reasoning.items, .content = content.items, .ids = ids.items, .names = names.items, .arguments = arguments.items, .rejected = rejected, .finish = finish, .usage = usage, .kept = kept, .eos_len = script.eos_len, .grammars = grammars.compiled, .tool_grammars = tool_grammars.compiled, .token_ids = token_ids };
+    return .{ .reasoning = reasoning.items, .content = content.items, .ids = ids.items, .names = names.items, .arguments = arguments.items, .rejected = rejected, .finish = finish, .usage = usage, .kept = kept, .eos_len = script.eos_len, .grammars = grammars.compiled, .tool_grammars = tool_grammars.compiled, .token_ids = token_ids, .grammar = try a.dupe(u8, grammars.text[0..grammars.len]) };
 }
 
 pub fn ask(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8, stream: bool, stride: usize) !Seen {
@@ -275,6 +288,12 @@ pub fn ask(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
 /// The same route, whose scripted backend commits through the production lane Stream.
 pub fn askLane(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8, stream: bool, stride: usize) !Seen {
     return runMode(a, kind, reply, extra, stream, stride, "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]", true, true);
+}
+pub fn askLaneBudget(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8, stream: bool, stride: usize, budget: i64) !Seen {
+    return runModeBudget(a, kind, reply, extra, stream, stride, "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]", true, true, budget, true, null);
+}
+pub fn askLaneBody(a: std.mem.Allocator, kind: []const u8, reply: []const u32, body: json.Value, stream: bool, stride: usize) !Seen {
+    return runModeBudget(a, kind, reply, "", stream, stride, "", true, true, 0, false, body);
 }
 
 fn askRaw(a: std.mem.Allocator, reply: []const u32, stream: bool, stride: usize) !Seen {
@@ -331,7 +350,9 @@ test "Inkling 2 reply: repeated blocks and a native JSON tool call agree whole a
     const got = try probe(arena.allocator(), raw, tools);
     try t.expectEqualStrings("Check ", got.reasoning);
     try t.expectEqualStrings("Before After", got.content);
-    try t.expectEqualStrings("call_0", got.ids);
+    try t.expectEqual(@as(usize, 29), got.ids.len);
+    try t.expect(std.mem.startsWith(u8, got.ids, "call_"));
+    for (got.ids["call_".len..]) |c| try t.expect(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'));
     try t.expectEqualStrings("lookup", got.names);
     try t.expectEqualStrings("{\"q\":\"x\",\"nested\":{\"ok\":true}}", got.arguments);
 }

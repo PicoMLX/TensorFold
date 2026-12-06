@@ -50,7 +50,7 @@ last two hold the families with only a Metal, HIP or scoring backend.
 | Optimization | q3.5 | fnext | glm | gem4 | nemo |
 | --- | --- | --- | --- | --- | --- |
 | 1. Prompt tail | done [#2229] | yes | yes | done [#2432] | done [#2432] |
-| 2. Paged KV | done C[#1750] M[#1294] | done [#1169] | done [#1163] | done [#1619] | done C[#935] M[#1537] |
+| 2. Paged KV | done C[#1750] M[#1294]; M tensor-unit causal prompt bounds prepared (#2912) | done [#1169] | done [#1163] | done [#1619] | done C[#935] M[#1537] |
 | 3. Prompt store | done [#1357] | yes (host store) | done [#1732] | done [#1883] | yes C open M[#1850] |
 | 4. iGPU states | done [#2113] | done¹ | yes | done¹ | done¹ |
 | 5. State walk | open C[#2392] | open C[#2392] | done [#2215] | open C[#2392] | open C[#2392] |
@@ -66,8 +66,8 @@ last two hold the families with only a Metal, HIP or scoring backend.
 | 15. MTP | done [#1562]; dense C done [#3582] | done [#1925] | done [#1585]; wide C done [#2257] | done [#1385] | done [#997] |
 | 16. DFlash(2) | done [#1465] | yes | done C[#979], open M[#3152] | done C¹ M[#879] | yes |
 | 17. DSpark | yes | yes | yes | yes | yes |
-| 18. Copy drafts | done [#1477] | done [#468] | done [#2146]; wide C done [#2257] | done [#2022] | done [#1974] |
-| 19. Shared drafts | done [#1562] | no (null [#1762]) | done [#1779]; cap C done [#2257] | done [#1779] | done [#768] |
+| 18. Copy drafts | done [#1477] | done [#468]; wide C open | done [#2146]; wide C done [#2257] | done [#2022] | done [#1974] |
+| 19. Shared drafts | done [#1562] | no (null [#1762]) | done [#1779]; sampled CUDA windows share a logit gather; cap C done [#2257] | done [#1779] | done [#768] |
 | 20. Solo chunks | yes | done C[#1733] M[#2167] | done [#1823] | done C[#2391] | yes |
 | 21. Read-ahead | done [#1928] | no (row 22) | done [#1616] | done [#1928] | done [#2033] |
 | 22. Direct load | done [#2282] | done [#1901] | yes | done [#2282] | done [#458] |
@@ -88,6 +88,9 @@ last two hold the families with only a Metal, HIP or scoring backend.
 | 37. Text metadata uploads | failed C[#3741] | ? | ? | ? | ? |
 | 38. Greedy readback | ? | ? | ? | ? | ? |
 | 39. Drafted rows share the walk | open H[#4673] | ? | ? | ? | ? |
+| Lossless BF16 device embeddings | open C [Qwen NVFP4](https://github.com/ashhart/TensorFold/issues/6073) | ? | ? | ? | ? |
+| 40. Mapped host embeddings | yes | ? | ? | ? | ? |
+| 41. Optional sampler probability output | ? | ? | yes C [#3711] | ? | ? |
 
 | Optimization | kol1 | spk25 | dory | mm3 | dsv41 |
 | --- | --- | --- | --- | --- | --- |
@@ -101,7 +104,7 @@ last two hold the families with only a Metal, HIP or scoring backend.
 | 8. Disk cache | yes | done [#3135] | done [#3135] | yes | done¹ |
 | 9. FP8 KV | yes | yes | yes | yes | no (FP8 by design) |
 | 10. FP4/FP8 decode | failed [#1448] | no (bf16) | yes | no (EXL3) | yes |
-| 11. Fused proj. | done¹ | done [#1783] | yes | done¹ | done¹ |
+| 11. Fused proj. | done¹ | done [#1783] | done [#3131] | done¹ | done¹ |
 | 12. Add + norm | done¹ | done¹ | done [#1256] | done¹ | done M[#1714] ? C |
 | 13. MoE grouped | done¹ | no (dense) | no (dense) | done [#1388] | done M[#1707] |
 | 14. CUDA graphs | done¹ | done¹ | done¹ | yes | done¹ |
@@ -130,6 +133,8 @@ last two hold the families with only a Metal, HIP or scoring backend.
 | 37. Text metadata uploads | ? | ? | ? | ? | ? |
 | 38. Greedy readback | ? | ? | ? | ? | ? |
 | 39. Drafted rows share the walk | ? | ? | ? | ? | ? |
+| 40. Mapped host embeddings | ? | ? | ? | ? | ? |
+| 41. Optional sampler probability output | ? | ? | ? | yes C [#3711] | ? |
 
 | Optimization | lfm2m | lfm3 | qwen4 | ling |
 | --- | --- | --- | --- | --- |
@@ -172,6 +177,9 @@ last two hold the families with only a Metal, HIP or scoring backend.
 | 37. Text metadata uploads | ? | ? | ? | ? |
 | 38. Greedy readback | ? | ? | ? | ? |
 | 39. Drafted rows share the walk | ? | ? | ? | ? |
+| 40. CPU KDA heads | n/a | n/a | n/a | done CPU, exact independent heads (Refs #1247) |
+| 41. Mapped host embeddings | ? | ? | ? | ? |
+| 42. Optional sampler probability output | ? | ? | ? | ? |
 
 q3.5 `qwen3_5` (C, M, H, X), fnext `flashnext` (C, M, H), glm `glm` (C, M), gem4 `gemma4` (C, M, X),
 nemo `nemotron` (C, M, H, X), kol1 `kolibri1` (C), spk25 `spark25` (C, M),
@@ -191,7 +199,7 @@ ling `ling` (host package only, no engine yet; CUDA plan in [#850]).
 | 8. Disk cache | done¹ | no (scores) | yes | yes |
 | 9. FP8 KV | yes | no (scores) | yes | yes |
 | 10. FP4/FP8 decode | no (Metal) | no (bf16) | no (Metal) | no (Metal) |
-| 11. Fused proj. | done¹ | yes | yes | done¹ |
+| 11. Fused proj. | done¹; mixed KV, norm-RoPE and fused cache/QA prepared #2940 | yes | yes | done¹ |
 | 12. Add + norm | done M¹ | done¹ | done¹ | yes |
 | 13. MoE grouped | done [#1125] | no (dense) | no (dense) | done¹ |
 | 14. CUDA graphs | no (Metal) | no (scores) | no (Metal) | no (Metal) |
@@ -220,52 +228,56 @@ ling `ling` (host package only, no engine yet; CUDA plan in [#850]).
 | 37. Text metadata uploads | ? | ? | ? | ? |
 | 38. Greedy readback | ? | ? | ? | ? |
 | 39. Drafted rows share the walk | ? | ? | ? | ? |
+| 40. Mapped host embeddings | ? | ? | ? | ? |
+| 41. Optional sampler probability output | ? | ? | ? | ? |
 
-| Optimization | gdsa | kimi | qwen3 |
-| --- | --- | --- | --- |
-| 1. Prompt tail | no (Metal) | no (Metal) | no (HIP only) |
-| 2. Paged KV | yes | yes | no (prompt) |
-| 3. Prompt store | yes | yes | no (prompt) |
-| 4. iGPU states | no (unified) | no (unified) | no (prompt) |
-| 5. State walk | yes | yes | no (prompt) |
-| 6. KV ledger | yes | yes | no (prompt) |
-| 7. Host KV tier | yes | yes | no (prompt) |
-| 8. Disk cache | yes | yes | no (prompt) |
-| 9. FP8 KV | yes | yes | no (prompt) |
-| 10. FP4/FP8 decode | no (Metal) | no (Metal) | no (bf16) |
-| 11. Fused proj. | yes | yes | yes |
-| 12. Add + norm | done¹ | done M¹ | yes |
-| 13. MoE grouped | done¹ | done¹ | no (dense) |
-| 14. CUDA graphs | no (Metal) | no (Metal) | no (prompt) |
-| 15. MTP | done¹ | no (DSpark) | no (prompt) |
-| 16. DFlash(2) | yes | yes | no (prompt) |
-| 17. DSpark | yes | yes | no (prompt) |
-| 18. Copy drafts | done M¹ | done [#2221] | no (prompt) |
-| 19. Shared drafts | yes | yes | no (prompt) |
-| 20. Solo chunks | yes | yes | no (prompt) |
-| 21. Read-ahead | no (Metal) | no (Metal) | yes |
-| 22. Direct load | yes | yes | yes |
-| 23. Page drop | done M[#1888] | yes | yes |
-| 24. L2 prefetch | no (Metal) | no (Metal) | no (prompt) |
-| 25. TP ranks | yes | yes | no (small) |
-| 26. Pipeline | yes | yes | no (small) |
-| 27. Profiles | yes | yes | yes |
-| 28. Scale index | ? | ? | ? |
-| 29. DSpine | no (no drafter) | no (no drafter) | no (prompt) |
-| 30. Small-kernel fusion | ? | ? | ? |
-| 31. Stream-tile prefetch | ? | ? | ? |
-| 32. Filled-item prompt grid | ? | ? | ? |
-| 33. Dependent launches | ? | ? | ? |
-| 34. Rows together | no (Metal) | no (Metal) | no (prompt) |
-| 35. FP8 KV prefill waits | ? | ? | ? |
-| 36. Qwen normalization and head | ? | ? | ? |
-| 37. Text metadata uploads | ? | ? | ? |
-| 38. Greedy readback | ? | ? | ? |
-| 39. Drafted rows share the walk | ? | ? | ? |
+| Optimization | gdsa | kimi | qwen3 | snloop |
+| --- | --- | --- | --- | --- |
+| 1. Prompt tail | no (Metal) | no (Metal) | no (HIP only) | done M¹ |
+| 2. Paged KV | yes | yes | no (prompt) | done M[#2283] |
+| 3. Prompt store | yes | yes | no (prompt) | yes |
+| 4. iGPU states | no (unified) | no (unified) | no (prompt) | no (unified) |
+| 5. State walk | yes | yes | no (prompt) | yes |
+| 6. KV ledger | yes | yes | no (prompt) | yes |
+| 7. Host KV tier | yes | yes | no (prompt) | yes |
+| 8. Disk cache | yes | yes | no (prompt) | done¹ |
+| 9. FP8 KV | yes | yes | no (prompt) | yes |
+| 10. FP4/FP8 decode | no (Metal) | no (Metal) | no (bf16) | no (Metal) |
+| 11. Fused proj. | yes | yes | yes | open M[#3859] |
+| 12. Add + norm | done¹ | done M¹ | yes | open M[#3859] |
+| 13. MoE grouped | done¹ | done¹ | no (dense) | no (dense) |
+| 14. CUDA graphs | no (Metal) | no (Metal) | no (prompt) | no (Metal) |
+| 15. MTP | done¹ | no (DSpark) | no (prompt) | open M |
+| 16. DFlash(2) | yes | yes | no (prompt) | yes |
+| 17. DSpark | yes | yes | no (prompt) | yes |
+| 18. Copy drafts | done M¹ | done [#2221] | no (prompt) | done¹ |
+| 19. Shared drafts | yes | yes | no (prompt) | open M |
+| 20. Solo chunks | yes | yes | no (prompt) | yes |
+| 21. Read-ahead | no (Metal) | no (Metal) | yes | no (Metal) |
+| 22. Direct load | yes | yes | yes | yes |
+| 23. Page drop | done M[#1888] | yes | yes | done M[#1885] |
+| 24. L2 prefetch | no (Metal) | no (Metal) | no (prompt) | no (Metal) |
+| 25. TP ranks | yes | yes | no (small) | no (9B) |
+| 26. Pipeline | yes | yes | no (small) | no (9B) |
+| 27. Profiles | yes | yes | yes | yes |
+| 28. Scale index | ? | ? | ? | ? |
+| 29. DSpine | no (no drafter) | no (no drafter) | no (prompt) | no (no drafter) |
+| 30. Small-kernel fusion | ? | ? | ? | ? |
+| 31. Stream-tile prefetch | ? | ? | ? | ? |
+| 32. Filled-item prompt grid | ? | ? | ? | ? |
+| 33. Dependent launches | ? | ? | ? | ? |
+| 34. Rows together | no (Metal) | no (Metal) | no (prompt) | ? |
+| 35. FP8 KV prefill waits | ? | ? | ? | ? |
+| 36. Qwen normalization and head | ? | ? | ? | ? |
+| 37. Text metadata uploads | ? | ? | ? | ? |
+| 38. Greedy readback | ? | ? | ? | ? |
+| 39. Drafted rows share the walk | ? | ? | ? | ? |
+| 40. Mapped host embeddings | ? | ? | ? | ? |
+| 41. Optional sampler probability output | ? | ? | ? | ? |
 
 q27 `qwen27` (M: Qwen3.8-27B and Qwen3.5-MoE), lfm2 `lfm2` (C: LFM2-VL, scores decisions and writes no text),
 llama `llama` (M), step5 `step5` (M), gdsa `glm_dsa` (M), kimi `kimi_k3` (M, native serving on [#2221]),
-qwen3 `qwen3` (H: embeddings and rerankers, prompt only).
+qwen3 `qwen3` (H: embeddings and rerankers, prompt only), snloop `sensenova_loop` (M: SenseNova-Loop-9B via `qwen27`).
 
 Not in the table: `h3` (MiniMax H3 denoising blocks), `drama3` (speech), `moss_image`, `qwen_image`, `radio`, and
 the HIP OCR families `dots_mocr` and `glm_ocr`. They are not autoregressive text servers on the lane host, so few rows
@@ -363,6 +375,15 @@ below; these are estimates for planning a port, not results.
    its DFlash2 drafter, turns 2 to 6 of a six-turn chat reused 1,450 to 1,635 prompt tokens and took 0.72 to 1.33 s
    against 1.78 to 2.10 s unset. Prompt passes are cut at replies, so one of the six replies differed from the unset
    path; resumed and fresh replies matched with it set. This mode remains incompatible with `TF_QWEN_KV_SHARE`.
+
+   Qwen3.8-27B on Metal can opt into states at message starts with `TF_QWEN27_MESSAGE_STARTS=1` ([#4932], [#3617]). On an M5
+   Ultra with Qwen3.8-27B MLX 4-bit, a 32,768-token history of four tool results whose last result was then edited
+   reused 21,041 tokens and answered in 9.5 s against 24.5 s unset; replies matched a fresh cache-off pass, greedy and
+   seeded, with and without DFlash2. The starts take only room the cache can already promise, except the rewind state
+   at the last user message's start of a prompt among the last 16 with a rewind state: a full store evicts for it
+   beside the endpoint, never another conversation's rewind state, so a repeating client's next question resumes
+   there. Five assistant clients asking in turn in a 6 GiB cache reused 38.9% of prompt tokens, against 29.5% on
+   main.
 
 4. **Prompt states in device memory on integrated GPUs.** On a GB10 the device and host share memory, so a kept
    state can stay where it is instead of being copied through pinned host memory on every save ([#2043]). On Qwen
@@ -462,10 +483,19 @@ below; these are estimates for planning a port, not results.
 
     Those 12 Nov measurements predate the 13 Nov rebase onto main (`223da7659b2f1ec7a6fe666cb064d839382d6fce`); rerun the cold-prompt gate on the rebased candidate before treating them as current qualification evidence.
 
+    Flash Next CUDA has an opt-in `TF_FLASHNEXT_PREFILL_MTP_LEAN=1` prompt-head path. It retains the KV and indexer
+    caches, skips proposal attention, experts, last-row outputs, scores and graph capture, and bounds pieces by 3,072
+    rows and one quarter of the admitted scratch capacity. #5332 uses that bound to keep the native `fc_h` lane's two
+    four-stream `part` slices in the existing allocation while retaining pieces wider than 256 when capacity permits.
+    The default is off and its `cap / 2`, 256-row plan is unchanged. Host checks cover cache bytes, poisoned outputs and
+    scratch plans at one- and five-stream capacities; device byte-equality, memory and timing qualification remain required.
+
 16. **DFlash and DFlash2 drafters.** An external block drafter reads the target's hidden taps and drafts a block (or a
     tree) a step. It needs a trained drafter for each target; see [training a drafter](recipes/training-a-drafter.md).
     Qwen27 Metal retains its target-verified long-copy tail for an eligible lone greedy request at the M5
     16-row default; sampled and shared requests keep the lane core ([#3013](https://github.com/ashhart/TensorFold/issues/3013)).
+    Qwen3.5 CUDA mixed-width batches project narrow and wide contexts through their own DFlash2/DSpine head paths
+    ([#3460](https://github.com/ashhart/TensorFold/issues/3460)); hardware timing and token-identity receipts are pending.
 
 17. **DSpark drafters.** A drafter that ships with the release (DeepSeek-V4.1's `mtp.i` blocks, MiniMax-M3.1's, Kimi
     K3's) drafts from the target's taps with a confidence schedule. Applies wherever a DSpark drafter exists for the
@@ -811,6 +841,7 @@ below; these are estimates for planning a port, not results.
 [#2633]: https://github.com/ashhart/TensorFold/pull/2633
 [#2634]: https://github.com/ashhart/TensorFold/pull/2634
 [#3582]: https://github.com/ashhart/TensorFold/pull/3582
+[#3617]: https://github.com/ashhart/TensorFold/issues/3617
 [#3652]: https://github.com/ashhart/TensorFold/issues/3652
 [#2784]: https://github.com/ashhart/TensorFold/pull/2784
 [#2950]: https://github.com/ashhart/TensorFold/pull/2950
@@ -825,3 +856,4 @@ below; these are estimates for planning a port, not results.
 [#3741]: https://github.com/ashhart/TensorFold/issues/3741
 [#3811]: https://github.com/ashhart/TensorFold/issues/3811
 [#4673]: https://github.com/ashhart/TensorFold/pull/4673
+[#4932]: https://github.com/ashhart/TensorFold/pull/4932

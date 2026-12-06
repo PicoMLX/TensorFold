@@ -134,29 +134,50 @@ pub const Run = struct {
     ngram: []const u8 = "shard_", // how the checkpoint spells its n-gram table shards (index.ngramSpelling)
 
     load_limit: u64 = 0,
-    objects: @import("owned.zig").Owner(mtl) = .{},
+    objects: @import("../../core/owned.zig").Owner(mtl) = .{},
     files: std.ArrayList(c_int) = .empty,
     maps: std.ArrayList(mtl.MappedFile) = .empty,
+    tfq3: ?*@import("tfq3.zig").Pipes = null,
+    tfq3_tables: ?mtl.Buffer = null,
+    tfq3_maps: std.ArrayList(@import("tfq3.zig").MappedShard) = .empty,
     rows_cleanup: ?struct { ctx: *anyopaque, call: *const fn (*anyopaque) void } = null,
     closed: bool = false,
 
     pub fn begin(r: *Run, cb: mtl.CommandBuffer, mode: mtl.DispatchType) void {
+        if (r.tp) |t| if (t.sync.event != null) {
+            t.sync_queue = r.queue;
+            t.sync.active = true;
+        };
         r.enc = if (r.fsr) |s| s.commands.begin(cb, mode) else cb.compute(mode);
     }
 
     pub fn finishEncoding(r: *Run, cb: mtl.CommandBuffer) !mtl.CommandBuffer {
         if (r.fsr) |s| return s.commands.end(r.enc);
+        if (r.tp) |t| if (t.sync.event != null) {
+            const final = r.enc.commandBuffer();
+            t.sync.end(r.enc);
+            try t.sync.check();
+            if (t.failed.load(.acquire)) return error.TpLinkFailed;
+            return final;
+        };
         r.enc.end();
         return cb;
     }
 
     pub fn abort(r: *Run) void {
+        if (r.tp) |t| if (t.sync.event != null) return t.sync.end(r.enc);
         if (r.fsr) |s| {
             s.commands.abort(r.enc);
             const drain = r.queue.commandBuffer();
             drain.commit();
             drain.wait();
         } else r.enc.end();
+    }
+
+    pub fn prepareTpDrop(r: *Run) bool {
+        const t = r.tp orelse return true;
+        if (t.sync.event == null) return true;
+        return @import("tp_sync_exchange.zig").prepareDrop(t, &r.objects, r.queue);
     }
 
     pub const deinit = @import("run_cleanup.zig").drop;

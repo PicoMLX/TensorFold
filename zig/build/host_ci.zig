@@ -65,10 +65,12 @@ const linux_compile = [_][]const u8{
     "compile-recurrent-bookkeeping-host",
     "compile-release-paths-host",
     "dsv41-prefill-heads",
+    "dsv41-prefill-contract",
 };
 
 const linux_deepseek = [_][]const u8{
     "test-dsv41-device-host",
+    "test-dsv41-exl3-experts-host",
     "test-dsv41-forward",
     "test-dsv41-wait-reasons-host",
     "test-sessions-writes-host",
@@ -90,6 +92,7 @@ const linux_fast = [_][]const u8{
     "test-native-options-host",
     "test-template-limits-host",
     "test-originals-host",
+    "test-model-helpers-host",
     "test-tokenizer-host",
 };
 
@@ -143,6 +146,7 @@ const linux_host = [_][]const u8{
     "test-dsv41-assets-host",
     "test-dsv41-bounds-host",
     "test-dsv41-cuda-host",
+    "test-dsv41-prefill-contract-host",
     "test-dsv41-engram-alloc",
     "test-dsv41-env-host",
     "test-dsv41-kv",
@@ -192,6 +196,7 @@ const linux_host = [_][]const u8{
     "test-glm-ring-host",
     "test-glm-scheduling-host",
     "test-glm-structured-host",
+    "test-glm-tfq3-host",
     "test-group-sums-stress-host",
     "test-inc4-round-host",
     "test-inc4-rows-host",
@@ -205,6 +210,7 @@ const linux_host = [_][]const u8{
     "test-living-shards-host",
     "test-merge",
     "test-metal-residency-host",
+    "test-metal-residency-owners-host",
     "test-nemotron-copies-host",
     "test-omni-slide-host",
     "test-omni-video-host",
@@ -233,6 +239,8 @@ const linux_host = [_][]const u8{
     "test-qwen35-decode-records-host",
     "test-qwen35-images-host",
     "test-qwen35-metal-host",
+    "test-qwen35-explain-host",
+    "test-inkling2-explain-host",
     "test-qwen35-metal-scope-host",
     "test-qwen35-rounds-host",
     "test-qwen35-stack-symbols-host",
@@ -324,6 +332,7 @@ const macos_fast = [_][]const u8{
     "test-flashnext-ssd-budget-host",
     "test-flashnext-ssd-review-host",
     "check-qwen27-speed-host",
+    "test-qwen27-metal4-host",
     "test-cluster-membership-host",
     "test-glm-disk-charge-host",
     "test-living-metal-host",
@@ -331,10 +340,12 @@ const macos_fast = [_][]const u8{
     "test-originals-host",
     "test-persistence-identity-host",
     "test-qwen27-bank-boundary-host",
+    "test-qwen27-outgrown-host",
     "test-qwen27-prompt-floor-host",
     "test-qwen27-reply-cache-host",
     "test-qwen27-startup-host",
     "test-template-limits-host",
+    "test-model-helpers-host",
     "test-tokenizer-host",
 };
 

@@ -5,6 +5,9 @@ pub const hidden: u32 = 2304;
 pub const intermediate: u32 = 1152;
 pub const expert_count: u32 = 128;
 pub const top_k: u32 = 8;
+pub const grouped_tile_m: u32 = 8;
+pub const max_grouped_rows: u32 = 64;
+pub const max_grouped_pairs: u32 = max_grouped_rows * top_k;
 
 pub const Format = enum {
     nvfp4,
@@ -40,19 +43,36 @@ pub const Geometry = struct {
     }
 };
 
-/// Threadgroups of 32 over `n` outputs, rounded up without overflowing at the largest u32 widths.
-fn blocks(n: u32) u32 {
-    return n / 32 + @intFromBool(n % 32 != 0);
+/// Threadgroups of `width` along the outputs, rounded up without overflowing at the largest u32 widths.
+fn blocksWidth(n: u32, width: u32) u32 {
+    return n / width + @intFromBool(n % width != 0);
 }
 
 /// A product's grid: every output of every route pair at once.
 pub fn geometry(c: Call) Geometry {
-    return .{ .groups = c.rows * c.topk, .blocks = blocks(c.n) };
+    return .{ .groups = c.rows * c.topk, .blocks = blocksWidth(c.n, 32) };
 }
 
 /// The combine's grid: every output of every token at once.
 pub fn combineGeometry(c: Call) Geometry {
-    return .{ .groups = c.rows, .blocks = blocks(c.n) };
+    return .{ .groups = c.rows, .blocks = blocksWidth(c.n, 128), .threads = 128 };
+}
+
+/// Exact tight upper bound on active expert tiles for `rows * topk` pairs across `experts` with `grouped_tile_m`.
+pub fn maxTiles(c: Call) u32 {
+    const pairs = c.rows * c.topk;
+    const active = @min(c.experts, pairs);
+    return active + (pairs - active) / grouped_tile_m;
+}
+
+/// GPU scratch bytes needed by tf_ink2_expert_group: tile count + packed work items + pair map.
+pub fn groupBytes(rows: usize, topk: usize) usize {
+    return (1 + 2 * rows * topk) * @sizeOf(u32);
+}
+
+/// Grouped product grid: output blocks by worst-case expert tile count; inactive tiles exit on tile_id >= count.
+pub fn groupedGeometry(c: Call) Geometry {
+    return .{ .groups = maxTiles(c), .blocks = blocksWidth(c.n, 64), .threads = 64 };
 }
 
 pub fn check(c: Call) !void {
@@ -60,6 +80,13 @@ pub fn check(c: Call) !void {
         return error.BadExpertShape;
     if (c.k % c.format.block() != 0 or (c.format == .nvfp4 and c.k % 2 != 0))
         return error.BadExpertBlock;
+}
+
+pub fn checkGrouped(c: Call) !void {
+    try check(c);
+    const pairs = std.math.mul(u32, c.rows, c.topk) catch return error.BadExpertShape;
+    if (pairs > max_grouped_pairs or c.experts > std.math.maxInt(u16))
+        return error.BadExpertShape;
 }
 
 pub fn formatForLayer(layer: u32) !Format {
@@ -104,7 +131,8 @@ pub fn nvWeight(codes: u8, column: u32, scale: u8, factor: f32) f32 {
 }
 
 pub fn mxWeight(value: u8, scale: u8) f32 {
-    return roundBf16(std.math.ldexp(e4m3(value), @as(i32, scale) - 127));
+    const x = e4m3(value);
+    return if (x == 0) x else roundBf16(std.math.ldexp(x, @as(i32, scale) - 127));
 }
 
 pub fn softcap(x: f32, cap: f32) f32 {
@@ -119,3 +147,35 @@ pub fn swiglu(gate: f32, up: f32) f32 {
 
 pub const MatrixArgs = extern struct { k: u32, n: u32, topk: u32, experts: u32 };
 pub const DecodeArgs = extern struct { rows: u32, k: u32 };
+pub const GroupArgs = extern struct { rows: u32, topk: u32, experts: u32, tile_m: u32 = grouped_tile_m };
+pub const GroupedMatrixArgs = extern struct { rows: u32, k: u32, n: u32, topk: u32, experts: u32 };
+
+/// Deterministic host grouping: counts[e] = min(n, cap), members[e * cap ..] in ascending pair order.
+pub fn groupReference(ids: []const i32, experts: u32, cap: u32, counts: []u32, members: []u32) void {
+    const e_len: usize = @intCast(experts);
+    @memset(counts[0..e_len], 0);
+    for (ids, 0..) |raw, p| {
+        if (raw < 0 or raw >= @as(i32, @intCast(experts))) continue;
+        const e: usize = @intCast(raw);
+        const n = counts[e];
+        if (n < cap) members[e * @as(usize, cap) + n] = @intCast(p);
+        counts[e] = n + 1;
+    }
+    for (counts[0..e_len]) |*c| c.* = @min(c.*, cap);
+}
+
+pub fn e4m3Bits(code: u8) u32 {
+    const exp: u32 = (code >> 3) & 15;
+    const mant: u32 = code & 7;
+    if (exp == 15 and mant == 7) return 0x7fc0_0000;
+    const v: f32 = if (exp != 0)
+        @bitCast(((exp + 120) << 23) | (mant << 20))
+    else
+        @as(f32, @floatFromInt(mant)) / 512.0;
+    return @bitCast(if ((code & 0x80) != 0) -v else v);
+}
+
+/// The narrow grouping remains at and below 256 pairs.
+pub fn wideGroup(c: Call) bool {
+    return @as(u64, c.rows) * c.topk > 256;
+}

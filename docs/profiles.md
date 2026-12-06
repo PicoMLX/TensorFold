@@ -61,6 +61,8 @@ Coverage includes:
 - Spark2.5 on CUDA: `TENSORFOLD_SPARK25_KV_PAGES`, full caches in pool pages by default, where `0` keeps them linear.
 - LFM2.5-24B-A2B on CUDA: `TENSORFOLD_LFM2_KV_PAGES`, attention caches in pool pages by default, where `0` gives
   each stream fixed pages made at open.
+- LFM3-1.7B on CUDA: `TENSORFOLD_LFM3_KV_PAGES`, full-attention caches in pool pages by default, where `0` gives
+  each stream fixed pages made at open.
 - Nemotron-H on Metal: `TF_NEMOTRON_METAL_KV_PAGES`, where exactly `1` puts keys
   and values in the core pool's pages.
 - Qwen on Metal: `TF_QWEN27_METAL_KV_PAGES` (the 27B) and `TF_QWEN35_METAL_KV_PAGES`, where exactly `1` puts keys and
@@ -278,6 +280,12 @@ exchange references, including that exchange in graph replays. NCCL selects thos
 topology. The suite prints the reason, the two reference types and the number of comparisons left out; all sums,
 gathers, remaining graph nodes and timing sweeps still run. Other topologies keep the complete suite.
 
+
+### Qwen device embedding storage
+
+For Qwen3.8-27B ModelOpt NVFP4 on CUDA, `TF_QWEN_BYTEHINGE_EMBED=1` packs the device-resident BF16 input
+embedding at load and reconstructs requested rows on the GPU. Set `--embedding-residency device` to compare
+both modes on the same GPU. With the switch unset or set to `0`, the loader uses its usual embedding storage.
 
 ### Qwen host KV placement
 

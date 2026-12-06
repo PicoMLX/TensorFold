@@ -1,5 +1,11 @@
 # Third-party notices
 
+## ByteHinge Qwen embedding codec
+
+Copyright 2026 Maharajahu. The CUDA row codec is adapted from
+[ByteHinge v1.1.0](https://github.com/Maharajahu/ByteHinge/tree/96fe21b8a8fe41d867b4045c5bfa9a59ac96b2ac/integrations/qwen-embedding)
+under the [Apache License, Version 2.0](LICENSES/Apache-2.0.txt).
+
 ## Kimi K3 and K3.1-Pro release fixtures and native text adapter
 
 The configuration fixtures in `zig/src/families/kimi_k3/fixtures/` are Moonshot AI's release files, Copyright (c) 2026
@@ -70,14 +76,6 @@ The native engine carries that adaptation. `zig/kernels/metal/qwen3_5/gdn_pre.me
 `gdn_post.metal` are generated from the Python engine's dense Qwen kernels, whose recurrence step is `lane_tree.py`'s.
 `zig/kernels/metal/core/deltanet.metal` and Flash Next's `zig/kernels/metal/flashnext/q4_gdn_*.metal` run the same
 model math.
-
-## Vulkan affine projections
-
-`zig/kernels/vulkan/qmm.comp` adapts the GLSL shader from
-[mlx-omarchy](https://github.com/joshuaswarren/omarchy-mlx), MIT License,
-Copyright © 2026 Joshua Warren and mlx-omarchy contributors.
-Its arithmetic is unchanged; the native Vulkan path does not link MLX.
-See [the license text](LICENSES/mlx-omarchy-MIT.txt).
 
 ## Qwen Flash Next
 
@@ -469,6 +467,19 @@ recipe commit e1f564eb915bb5272474b6c1c527aec3b9ed3de6. It credits TensorFold Co
 arithmetic and staging design. Copyright (c) 2026 MiaAI-Lab and Copyright (c) 2026 TensorFold contributors.
 The complete original MIT notices and permission text are retained in [Mia-FlashNext-MIT.txt](LICENSES/Mia-FlashNext-MIT.txt).
 
+## MiaAI-Lab Flash Next int4 kernel
+
+`zig/kernels/cuda/fn_int4.cu` is the `fn_int4.cu` that patch 0002 of
+[MiaAI-Lab's dual-Spark recipe](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Dual-DGX-Sparks-TensorFold) creates, at
+recipe commit `04f2b53826dca9a52893f2bce9d49bb3d1828e88`, under the Apache License 2.0, Copyright 2026 MiaAI-Lab.
+That recipe's NOTICE reads "Qwen3.8-Flash-Next on 2x DGX Spark with TensorFold / Copyright 2026 MiaAI-Lab" and asks a
+redistributor to keep it and to state what changed, which this section and the file's own header do. The license text
+is [Apache-2.0.txt](LICENSES/Apache-2.0.txt). TensorFold's three changes: the head's dense items hold 16 MT rows rather
+than 16, one more `int4_prompt_kernel` instantiation builds for the routed gate/up (both marked `TF:` in the file), and
+the local copies of the mma, the non-allocating load and the `cp.async` copies are replaced by the shared ones in
+`zig/kernels/cuda/common/`, whose instruction text is the same. The groups-of-64 instantiations a two-rank serve would
+need are not built. The host packer and the launchers in `zig/src/cuda/int4.zig` are TensorFold's.
+
 ## Ling-3.0-tiny and Ling-3.1-flash
 
 Ling-3.0-tiny and Ling-3.1-flash are MIT licensed by inclusionAI. The host family package
@@ -568,6 +579,12 @@ extracted headers, with the same revision annotation. No revision was derived fr
 `release_chat_template.jinja` and `release_tokenizer_config.json` in the same folder are byte-identical copies of that
 revision's `chat_template.jinja` and `tokenizer_config.json`, under the same license.
 
+`tiny_mini_config.json` and the tensor table `tiny_mini_model_header.txt` in the same folder describe
+`hf-internal-testing/tiny-inkling2-mini` at revision `ee242a48af34ff0729518f4ac28cfcb847e470ab`, the tiny checkpoint
+that `docs/design/inkling-2-mini.md` names for same-engine exactness; its model card states no licence. The config is a
+byte-identical copy and the table holds only metadata from the `model.safetensors` header, no tensor data or weights.
+`tools/zig/inkling2_fixtures.py` rebuilds both, from that file or its extracted `model.header.json`.
+
 The Mini loop host/reference implementations in `zig/src/families/inkling2/loop.zig`, `loop_model.zig`, `loop_engine.zig`,
 `loop_math_cuda.zig`, the CUDA and Metal loop kernels and the stored-expert implementations in `modelopt.zig` and
 `zig/kernels/cuda/inkling2/modelopt.cu` are independent TensorFold implementations of the supplied math-only Mini
@@ -617,3 +634,48 @@ build [atakans/Hy4-flash-NVFP4](https://huggingface.co/atakans/Hy4-flash-NVFP4) 
 ([tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash) at revision `d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959`)
 under the Tencent Hy License 1.0 (see [the license text](LICENSES/Tencent-Hy-1.0.txt)); no weights are included.
 `tools/hy4_flash/nvfp4.py` and `tools/hy4_flash/engram_fp8.py` rebuild that checkpoint (`docs/receipts/hy4-flash-nvfp4/`).
+
+## ERNIE 5.5 pre-tokenizer fixture
+
+`zig/src/core/tokenizer/fixtures/onig_anchors.json` holds the pre-tokenizer steps of the `tokenizer.json` in Baidu's
+[baidu/ERNIE-5.5-Flash-Preview](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) at revision
+`ace1100dcde7bf4eb06add6ae11ce4f43a11ddfe` (all but its last, ByteLevel), under the Apache License 2.0 stated on its
+model card (see [the license text](LICENSES/Apache-2.0.txt)), and the pieces the Hugging Face tokenizers library splits
+with them and with a few other patterns. `tools/zig/onig_anchor_fixtures.py` rebuilds the file.
+
+## ERNIE 5.5 test fixtures and chat encoding
+
+`zig/src/families/ernie5_5/fixtures/` holds files and values taken from Baidu's
+[baidu/ERNIE-5.5-Flash-Preview](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) at revision
+`ace1100dcde7bf4eb06add6ae11ce4f43a11ddfe`, under the Apache License 2.0 stated on its model card (see
+[the license text](LICENSES/Apache-2.0.txt)): `config.json`, a byte-identical copy; `mini_tokenizer.json`, its
+`tokenizer.json` cut to added tokens 0 to 20, the byte alphabet and the first 1,500 merges; `release_header.txt`, the
+names, dtypes and shapes in its 128 model shards' safetensors headers, with no weights; and the prompts, spans and ids
+in `prompt_cases.json` and `mini_cases.json`, which the release's `encoding_ernie.py` and `tokenization_ernie.py`
+produced through the Hugging Face transformers and tokenizers libraries. `zig/src/families/ernie5_5/prompt.zig` writes
+the text part of that chat encoding in TensorFold's own code, written after reading `encoding_ernie.py` and checked
+against those outputs; no source is copied. `tools/zig/ernie5_5_fixtures.py` rebuilds all of these files.
+## Inkling 2 DSpark drafter kernels
+
+`zig/kernels/cuda/inkling2/dspark.cu`, `zig/kernels/cuda/inkling2/dspark_many.cuh` and
+`zig/src/families/inkling2/dspark_ops.zig` compute the drafter in
+`vllm/models/inkling2/nvidia/dspark.py` at commit `abb8194dc35e` of
+[vllm-project/vllm](https://github.com/vllm-project/vllm) (Apache-2.0): the tap mix and its RMS norm in
+`Inkling2DSparkDecoder.mix`, `Inkling2DraftSelfAttention`, `Inkling2DraftMLP` and the recurrent `Inkling2MarkovHead`.
+The drafter's weights ship in Thinking Machines' Inkling 2 Small release under Apache-2.0. The kernels are TensorFold's
+own.
+
+## GigaChat 4 test fixtures
+
+`zig/src/families/gigachat4/fixtures/config_708b.json` is a byte-identical copy of the `config.json` of
+[ai-sage/GigaChat4-708B-A41B](https://huggingface.co/ai-sage/GigaChat4-708B-A41B) at revision
+`2baf8b0cf71f1528c14e7a274877d9c8fbf22697`, MIT License, Copyright (c) 2026 Giga (see
+[the license text](LICENSES/GigaChat4-MIT.txt)); `header_708b_fp8.txt` lists the names, dtypes and shapes in that
+release's 45 model shards' safetensors headers.
+
+TensorFold ships no GigaChat 4 37B weights or files. `tools/zig/gigachat4_fixtures.py` fetches their headers to a
+local folder outside the repository for the gated tests. Users obtain the checkpoint and accept its
+[Noncommercial License for individuals 1.0](https://huggingface.co/ai-sage/GigaChat4-37B-A4B)
+themselves: [FP8 release](https://huggingface.co/ai-sage/GigaChat4-37B-A4B),
+[BF16 release](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-bf16). TensorFold's Apache-2.0 licence does not
+change those terms. The 37B tests read only user-supplied local config and header files.

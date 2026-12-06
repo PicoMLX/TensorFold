@@ -118,10 +118,6 @@ pub const Auth = struct {
 
     /// A cached file with a complete raw or nested-encoded key, checked without whole-file allocation.
     pub fn fileContains(auth: Auth, a: Allocator, io: std.Io, path: []const u8) !bool {
-        return auth.fileContainsWithProgress(a, io, path, null);
-    }
-
-    pub fn fileContainsWithProgress(auth: Auth, a: Allocator, io: std.Io, path: []const u8, out: ?*std.Io.Writer) !bool {
         if (auth.bearer == null) return false;
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
@@ -129,13 +125,6 @@ pub const Auth = struct {
         defer body.deinit(a);
         var buf: [64 << 10]u8 = undefined;
         var offset: u64 = 0;
-        var progress: @import("pull_progress.zig").Verification = .{ .out = null, .total = 0 };
-        if (out != null) {
-            if (file.stat(io)) |stat| {
-                progress = .begin(out, stat.size);
-            } else |_| {}
-        }
-        defer progress.finish();
         while (true) {
             const n = try file.readPositionalAll(io, &buf, offset);
             if (n == 0) break;
@@ -145,7 +134,6 @@ pub const Auth = struct {
             };
             body.commit(safe.len);
             offset += n;
-            progress.advance(offset);
         }
         _ = body.finish(a) catch |err| {
             if (err == error.HubCredentialBody) return true;
@@ -240,11 +228,19 @@ pub fn token(a: Allocator, io: std.Io, env: ?*const std.process.Environ.Map, pro
     const path = try tokenPath(a, env, problem) orelse return null;
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_token + 1)) catch |e| switch (e) {
         error.FileNotFound => return null,
+        error.NotDir => return bad(a, problem, "the Hugging Face token file {s} cannot be read: {s} is a file, not a folder (the path comes from {s}); fix it, or set HF_TOKEN", .{ path, (try hub.blockedBy(a, io, path)) orelse path, tokenSource(env) }),
         error.StreamTooLong => return bad(a, problem, "the Hugging Face token file {s} is larger than a token; refusing to send it", .{path}),
         else => return bad(a, problem, "the Hugging Face token file {s} cannot be read ({t}); fix it, or set HF_TOKEN", .{ path, e }),
     };
     const text = std.mem.trim(u8, bytes, &std.ascii.whitespace);
     return if (text.len > 0) try usable(a, .{ .value = text, .source = path }, problem) else null;
+}
+
+/// The setting tokenPath took its path from, in tokenPath's order.
+fn tokenSource(env: ?*const std.process.Environ.Map) []const u8 {
+    if (nonEmpty(hub.envValue(env, "HF_TOKEN_PATH")) != null) return "HF_TOKEN_PATH";
+    if (nonEmpty(hub.envValue(env, "HF_HOME")) != null) return "HF_HOME";
+    return "HOME (the default ~/.cache/huggingface/token)";
 }
 
 /// HF_TOKEN_PATH, else $HF_HOME/token, else the home cache's; an empty value is unset, so no `token` where pull runs.

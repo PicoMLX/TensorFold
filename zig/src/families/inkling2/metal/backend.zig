@@ -1,27 +1,31 @@
 //! Inkling 2 Mini behind the lane engine: independent visit state and exact copy-window rollback.
 const std = @import("std");
+const builtin = @import("builtin");
 const mtl = @import("metal");
 const lanes = @import("lanes");
 const st = @import("state.zig");
 const fwd = @import("forward.zig");
 const Model = @import("model.zig").Model;
 const snapshot = @import("snapshot.zig");
-const cfg = @import("../config.zig");
+const img = @import("images.zig");
+const drafter_snap = @import("drafter_snap.zig");
+const policy = @import("gpu_tokens_policy.zig");
+const draws = @import("draw.zig");
+const flight = @import("flight.zig");
+const sample = @import("sample.zig");
 const be = lanes.backend;
+const decode_steps = @import("backend_decode.zig");
+const prof = @import("profile.zig");
 
-pub const Options = struct { capacity: usize, streams: u32 = 4, budget: u64 };
-const ring = 4096;
+pub const DrafterHandle = drafter_snap.Drafter;
+pub const SavedSnap = drafter_snap.Saved;
+
+pub const Options = policy.Options;
+pub const validateTaps = policy.validateTaps;
+const shared_widths = [_]usize{ 24, 32, 48, 64 };
 
 /// The prompt cache gets the bytes left by live streams and never evicts the state being restored.
 pub const Room = struct { ctx: *anyopaque, fit: *const fn (ctx: *anyopaque, bytes: u64, restoring: ?*anyopaque, prompt: []const u32) void };
-
-/// Mini's DSpark ABI is fixed: four visit taps in checkpoint order.
-pub fn validateTaps(c: *const cfg.Config, taps: []const u32) !void {
-    const mtp = c.mtp orelse return error.UnsupportedInkling2Taps;
-    const expected = [_]u32{ 5, 23, 41, 48 };
-    if (mtp.taps_n != expected.len or !std.mem.eql(u32, mtp.taps[0..mtp.taps_n], &expected) or !std.mem.eql(u32, taps, &expected))
-        return error.UnsupportedInkling2Taps;
-}
 
 pub const Metal = struct {
     gpa: std.mem.Allocator,
@@ -32,28 +36,45 @@ pub const Metal = struct {
     caches: std.AutoHashMapUnmanaged(*lanes.Stream, *st.Cache) = .empty,
     held: u64 = 0,
     room: ?Room = null,
-    tokens: []u32,
-    next: u64 = 0,
+    ring: flight.Ring,
     values: []f32,
     prepared: bool = false,
+    prefill_chunks: bool = false,
     sink: ?be.FeatureSink = null,
+    /// A forward's ms by window width, timed by `warm` / `measure`: the depth rule prices rounds with them.
+    costs: [st.window_rows]lanes.config.Cost = undefined,
+    timed: usize = 0,
+    shared: [shared_widths.len]lanes.config.Cost = undefined,
+    shared_timed: usize = 0,
     tap_gen: u64 = 0,
+    drafter: ?DrafterHandle = null,
+    verify_gen: u64 = 0,
+    profile: ?prof.Profiler = null,
+    pub var fail_first_draw_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
+    fn profilingEnabled() !bool {
+        return @import("sys").environment.read(bool, "TF_INK2_PROF", false);
+    }
 
     pub fn init(gpa: std.mem.Allocator, model: *Model, options: Options) !*Metal {
+        const prefill_chunks = try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_CHUNKS", false);
+        const profiling = try profilingEnabled();
         const out = try gpa.create(Metal);
         errdefer gpa.destroy(out);
         var scratch = try st.Scratch.init(model.device, st.batch_rows);
         errdefer scratch.deinit();
         var prompt = try st.Scratch.init(model.device, st.prompt_rows);
         errdefer prompt.deinit();
-        const tokens = try gpa.alloc(u32, ring);
-        errdefer gpa.free(tokens);
+        var ring_state = try flight.Ring.init(gpa, model.device);
+        errdefer ring_state.deinit();
         const values = try gpa.alloc(f32, model.config.text.unpadded_vocab);
-        out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = scratch, .prompt = prompt, .tokens = tokens, .values = values };
+        out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = scratch, .prompt = prompt, .ring = ring_state, .values = values, .profile = if (profiling) .{ .queue = model.queue } else null, .prefill_chunks = prefill_chunks };
         return out;
     }
 
     pub fn deinit(self: *Metal) void {
+        if (self.profile) |*p| p.reportRest();
+        self.ring.deinit();
         var it = self.caches.valueIterator();
         while (it.next()) |cache| {
             cache.*.deinit();
@@ -62,7 +83,6 @@ pub const Metal = struct {
         self.caches.deinit(self.gpa);
         self.scratch.deinit();
         self.prompt.deinit();
-        self.gpa.free(self.tokens);
         self.gpa.free(self.values);
         self.gpa.destroy(self);
     }
@@ -75,11 +95,12 @@ pub const Metal = struct {
     }
 
     pub fn facts(self: *const Metal) lanes.Model {
-        return .{ .exact_width = st.window_rows, .gpu_tokens = false, .hidden_rows = true, .batch_rows = st.batch_rows, .mtp = false, .speculate = false, .speculate_early = false, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true };
+        return .{ .exact_width = st.window_rows, .gpu_tokens = policy.target(self.options.gpu_tokens, self.prepared, self.drafter != null), .hidden_rows = true, .batch_rows = st.batch_rows, .mtp = false, .speculate = false, .speculate_early = false, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true, .window_costs = self.costs[0..self.timed], .shared_costs = self.shared[0..self.shared_timed] };
     }
 
     fn prepareFn(ptr: *anyopaque, taps: []const u32) !void {
         const self = cast(ptr);
+        try self.ring.drain();
         try validateTaps(&self.model.config, taps);
         if (self.prepared) return;
         const device = self.model.device;
@@ -94,6 +115,7 @@ pub const Metal = struct {
 
     fn featuresFn(ptr: *anyopaque, stream: *lanes.Stream, taps: []const u32, start: u64, count: u32) !be.Features {
         const self = cast(ptr);
+        try self.ring.drain();
         try validateTaps(&self.model.config, taps);
         if (!self.prepared) return error.UnpreparedInkling2Taps;
         const tp = (try self.cacheOf(stream)).tap;
@@ -111,9 +133,14 @@ pub const Metal = struct {
         return prefillFn(ptr, stream);
     }
 
-    fn nextTapGeneration(self: *Metal) u64 {
+    pub fn nextTapGeneration(self: *Metal) u64 {
         self.tap_gen +%= 1;
         return self.tap_gen;
+    }
+
+    pub fn nextVerifyGeneration(self: *Metal) u64 {
+        self.verify_gen +%= 1;
+        return self.verify_gen;
     }
 
     pub fn backend(self: *Metal) be.Backend {
@@ -124,103 +151,34 @@ pub const Metal = struct {
         return @ptrCast(@alignCast(ptr));
     }
 
-    fn cacheOf(self: *Metal, stream: *lanes.Stream) !*st.Cache {
+    pub fn cacheOf(self: *Metal, stream: *lanes.Stream) !*st.Cache {
         return self.caches.get(stream) orelse error.UnknownInklingStream;
     }
 
-    fn vocab(self: *const Metal) usize {
+    pub fn vocab(self: *const Metal) usize {
         return self.model.config.text.unpadded_vocab;
     }
 
-    fn logits(self: *Metal, cache: *st.Cache) []const f32 {
+    pub fn logits(self: *Metal, cache: *st.Cache) []const f32 {
         return cache.logits.slice(f32, self.vocab());
     }
 
-    fn draw(self: *Metal, l: []const f32, sampling: ?lanes.Sampling, position: u64, mask: []const u32) !u32 {
-        const t = sampled(sampling) orelse {
-            var best: ?usize = null;
-            for (l, 0..) |w, id| {
-                if (mask.len > 0 and !lanes.grammar.allows(mask, id)) continue;
-                if (best == null or w > l[best.?]) best = id;
-            }
-            return @intCast(best orelse return error.InklingEmptyTokenMask);
-        };
-        const values = if (mask.len == 0) l else blk: {
-            for (l, self.values, 0..) |w, *v, id| v.* = if (lanes.grammar.allows(mask, id)) w else -std.math.inf(f32);
-            break :blk self.values;
-        };
-        return lanes.gpu_full.draw(self.gpa, values, t, @intCast(position), null);
+    pub fn draw(self: *Metal, l: []const f32, sampling: ?lanes.Sampling, position: u64, mask: []const u32) !u32 {
+        if (comptime @hasDecl(mtl, "recordHostDraw")) mtl.recordHostDraw(self.model.device);
+        return draws.draw(self.gpa, l, self.values, sampling, position, mask);
     }
 
-    fn sampled(sampling: ?lanes.Sampling) ?lanes.Sampling {
-        const t = sampling orelse return null;
-        return if (t.temperature > 0) t else null;
-    }
-
-    fn take(self: *Metal) u64 {
-        const h = self.next;
-        self.next += 1;
-        return h;
-    }
-
-    fn put(self: *Metal, token: u32) u64 {
-        const h = self.take();
-        self.tokens[h % ring] = token;
-        return h;
-    }
-
-    fn feed(self: *Metal, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream) !void {
-        const base = cache.len;
-        var at: usize = 0;
-        while (at < ids.len) {
-            var end = @min(ids.len, at + st.prompt_rows);
-            if (stream) |sm| {
-                if (sm.isCancelled()) return error.Cancelled;
-                for (sm.chunks) |x| if (x > base + at and x < base + end) {
-                    end = x - base;
-                };
-                for (sm.reuse.marks) |x| if (x > base + at and x < base + end) {
-                    end = x - base;
-                };
-            }
-            const s = if (end - at > st.batch_rows) &self.prompt else &self.scratch;
-            const capture = self.prepared and stream != null;
-            if (capture) _ = self.nextTapGeneration();
-            const taps: ?st.Ref = if (capture) .{ .buf = s.taps.? } else null;
-            try fwd.run(self.model, s, cache, ids[at..end], .{ .taps = taps });
-            if (capture) {
-                const rows = end - at;
-                if (self.sink) |k| try k.take(k.ptr, stream.?, .{
-                    .buffer = @intFromPtr(s.taps.?.id),
-                    .offset = 0,
-                    .rows = @intCast(rows),
-                    .row_bytes = @intCast(st.feature_row_bytes),
-                    .space = .device,
-                    .dtype = .bf16,
-                }, @intCast(cache.len));
-                if (base + end == stream.?.prompt().len) {
-                    if (cache.last_tap == null) {
-                        cache.last_tap = try self.model.device.buffer(st.feature_row_bytes, mtl.ResourceOptions.shared);
-                        if (cache.follow) |f| f.join(f.ctx, cache.last_tap.?);
-                    }
-                    const bytes = s.taps.?.slice(u8, rows * st.feature_row_bytes);
-                    @memcpy(cache.last_tap.?.slice(u8, st.feature_row_bytes), bytes[(rows - 1) * st.feature_row_bytes ..][0..st.feature_row_bytes]);
-                    cache.tap = .{ .buf = cache.last_tap, .start = @intCast(cache.len + rows - 1), .rows = 1 };
-                }
-            }
-            cache.len += end - at;
-            if (stream) |sm| lanes.prefill_widths.completed(self.gpa, sm, end - at);
-            at = end;
-            if (stream) |sm| if (std.mem.indexOfScalar(u32, sm.reuse.marks, @intCast(cache.len)) != null) if (sm.reuse.hook) |k| k.at(k.ptr, sm, @intCast(cache.len));
-        }
-    }
+    const feed = @import("prefill_feed.zig").feed;
 
     fn prefillFn(ptr: *anyopaque, stream: *lanes.Stream) !void {
         const self = cast(ptr);
+        try self.ring.drain();
         const ids = stream.prompt();
         if (ids.len == 0 or ids.len + stream.max_new > self.options.capacity or self.caches.contains(stream)) return error.InvalidInklingPrompt;
-        if (stream.images.len > 0) return error.InklingHasNoImageTower;
-        const need = st.cacheBytes(ids.len + stream.max_new);
+        const min_cap = ids.len + stream.max_new;
+        const padded = @min(@as(usize, 1048576), min_cap + st.window_rows);
+        const cap = if (self.held + st.cacheBytes(padded) <= self.options.budget) padded else min_cap;
+        const need = st.cacheBytes(cap);
         if (self.held + need > self.options.budget) {
             std.log.warn("inkling2_loop: a stream needs {d:.1} GiB of state; {d:.1} of {d:.1} GiB are held", .{ gib(need), gib(self.held), gib(self.options.budget) });
             return error.InklingStateFull;
@@ -228,28 +186,115 @@ pub const Metal = struct {
         self.held += need;
         errdefer self.held -= need;
         if (self.room) |r| r.fit(r.ctx, self.options.budget - self.held, stream.reuse.saved, ids);
-        const cache = try self.createCache(ids.len + stream.max_new);
+        const cache = try self.createCache(cap);
         errdefer self.gpa.destroy(cache);
         errdefer cache.deinit();
         try self.caches.put(self.gpa, stream, cache);
         errdefer _ = self.caches.remove(stream);
         stream.cached = 0;
         if (stream.reuse.saved) |saved| {
-            const snap: *const snapshot.Snap = @ptrCast(@alignCast(saved));
-            if (snap.at < ids.len) {
-                if (snapshot.restore(cache, self.model.queue, snap)) stream.cached = @intCast(snap.at) else |_| stream.reuse_failed = true;
+            const snap: *const SavedSnap = @ptrCast(@alignCast(saved));
+            if (snap.target.at < ids.len) {
+                if (self.restoreSnap(cache, stream, snap)) {
+                    stream.cached = @intCast(snap.target.at);
+                } else |_| {
+                    cache.len = 0;
+                    if (self.drafter) |d| d.resetLane(stream);
+                    stream.reuse_failed = true;
+                }
             } else stream.reuse_failed = true;
         }
-        try self.feed(cache, ids[cache.len..], stream);
+        var pictures = try img.Rows.init(self.gpa, self.options.images, stream, cache.len);
+        defer pictures.deinit();
+        try self.feed(cache, ids[cache.len..], stream, &pictures);
+    }
+
+    pub fn restoreSnap(self: *Metal, cache: *st.Cache, stream: *lanes.Stream, snap: *const SavedSnap) !void {
+        if (self.drafter) |d| try d.restoreSnap(stream, if (snap.drafter) |*dr| dr else null, snap.target.at);
+        try snapshot.restore(cache, self.model.queue, &snap.target);
     }
 
     pub fn warm(self: *Metal) !void {
-        var cache = try st.Cache.init(self.model.device, st.prompt_rows + st.window_rows, &self.model.weight_plan);
+        try self.ring.drain();
+        var cache = try st.Cache.init(self.model.device, st.prompt_rows + st.window_rows + 4, &self.model.weight_plan);
         defer cache.deinit();
         var ids: [st.prompt_rows]u32 = undefined;
         for (&ids, 0..) |*t, i| t.* = @intCast(1000 + i * 37 % 20000);
-        try self.feed(&cache, &ids, null);
-        try fwd.run(self.model, &self.scratch, &cache, ids[0..st.window_rows], .{ .all = true });
+        try self.feed(&cache, &ids, null, null);
+        const tree_parents = [_]i32{ -1, 0, 0 };
+        try cache.beginTree(self.model.queue, 3, &tree_parents);
+        errdefer cache.rollback(self.model.queue) catch {};
+        _ = self.nextVerifyGeneration();
+        try fwd.runShared(self.model, &self.scratch, &.{.{ .cache = &cache, .rows = 3, .parents = &tree_parents }}, ids[0..3], .{ .all = true });
+        try cache.commitPath(self.model.queue, &.{ 0, 2 }, &self.model.tree);
+        _ = self.nextVerifyGeneration();
+        var warm_draws: [st.window_rows]?fwd.Draw = @splat(null);
+        warm_draws[0] = .{ .how = .greedy, .out = .{ .buf = self.scratch.picks, .off = 0 } };
+        warm_draws[1] = .{ .how = .{ .sampled = .{ .sampling = .{ .seed = 1, .temperature = 1.0, .top_k = 0, .top_p = 0.9 }, .position = 1 } }, .out = .{ .buf = self.scratch.picks, .off = 4 } };
+        warm_draws[2] = .{ .how = .{ .sampled = .{ .sampling = .{ .seed = 2, .temperature = 1.0, .top_k = 20, .top_p = 0.95 }, .position = 2 } }, .out = .{ .buf = self.scratch.picks, .off = 8 } };
+        warm_draws[3] = .{ .how = .{ .sampled = .{ .sampling = .{ .seed = 3, .temperature = 1.0, .top_k = 100, .top_p = 0.95 }, .position = 3 } }, .out = .{ .buf = self.scratch.picks, .off = 12 } };
+        try fwd.run(self.model, &self.scratch, &cache, ids[0..st.window_rows], .{ .all = true, .draws = if (self.options.gpu_tokens) &warm_draws else &.{} });
+        // A window of each width after that prompt, the second of two runs timed.
+        for (1..st.window_rows + 1) |rows| {
+            var ms: f64 = 0;
+            for (0..2) |attempt| {
+                const t0 = prof.now();
+                try fwd.run(self.model, &self.scratch, &cache, ids[0..rows], .{ .all = true });
+                if (attempt == 1) ms = prof.now() - t0;
+            }
+            self.costs[rows - 1] = .{ .width = @intCast(rows), .ms = ms };
+        }
+        self.timed = st.window_rows;
+    }
+
+    /// Times 1..window_rows if not timed yet and 4-stream shared batches up to batch_rows.
+    pub fn measure(self: *Metal) !void {
+        try self.ring.drain();
+        var ids: [st.batch_rows]u32 = undefined;
+        for (&ids, 0..) |*x, i| x.* = @intCast(1000 + i * 7919 % 50000);
+        const cap: usize = if (self.options.streams > 1) 4 else 1;
+        var caches: [4]st.Cache = undefined;
+        var made: usize = 0;
+        defer for (caches[0..made]) |*c| c.deinit();
+        for (caches[0..cap]) |*c| {
+            c.* = try st.Cache.init(self.model.device, 64, &self.model.weight_plan);
+            made += 1;
+        }
+        if (self.timed == 0) {
+            for (1..st.window_rows + 1) |rows| {
+                var ms: f64 = 0;
+                for (0..2) |attempt| {
+                    caches[0].len = 0;
+                    const t0 = prof.now();
+                    try fwd.run(self.model, &self.scratch, &caches[0], ids[0..rows], .{ .all = true });
+                    if (attempt == 1) ms = prof.now() - t0;
+                }
+                self.costs[rows - 1] = .{ .width = @intCast(rows), .ms = ms };
+            }
+            self.timed = st.window_rows;
+        }
+        self.shared_timed = 0;
+        if (self.options.streams > 1) {
+            for (shared_widths) |rows| {
+                if (rows > st.batch_rows) continue;
+                const seg_rows = rows / 4;
+                const segs = [_]fwd.Segment{
+                    .{ .cache = &caches[0], .rows = seg_rows },
+                    .{ .cache = &caches[1], .rows = seg_rows },
+                    .{ .cache = &caches[2], .rows = seg_rows },
+                    .{ .cache = &caches[3], .rows = seg_rows },
+                };
+                var ms: f64 = 0;
+                for (0..2) |attempt| {
+                    for (caches[0..4]) |*c| c.len = 0;
+                    const t0 = prof.now();
+                    try fwd.runShared(self.model, &self.scratch, &segs, ids[0..rows], .{ .all = true });
+                    if (attempt == 1) ms = prof.now() - t0;
+                }
+                self.shared[self.shared_timed] = .{ .width = @intCast(rows), .ms = ms };
+                self.shared_timed += 1;
+            }
+        }
     }
 
     fn firstFn(ptr: *anyopaque, stream: *lanes.Stream, position: u64) !u64 {
@@ -260,98 +305,70 @@ pub const Metal = struct {
         return cast(ptr).firstSlot(stream, position, mask);
     }
 
+    fn drawFirstSlot(ctx: anytype, out: u64) !void {
+        const self, const logits_buf, const how = ctx;
+        if (comptime builtin.is_test) if (fail_first_draw_for_test) return error.GpuFailed;
+        try sample.drawOne(self.model.queue, &self.model.sample, &self.model.glue, &self.scratch, .{ .buf = logits_buf }, .{ .how = how, .out = self.ring.slotOf(out) }, self.model.config.text.unpadded_vocab);
+    }
+
     fn firstSlot(self: *Metal, stream: *lanes.Stream, position: u64, mask: []const u32) !u64 {
+        const decode_start = if (self.profile != null) prof.now() else 0;
+        try self.ring.drain();
         const cache = try self.cacheOf(stream);
         if (position != cache.len or cache.pending != null) return error.InvalidInklingPosition;
-        return self.put(try self.draw(self.logits(cache), stream.sampling, position, mask));
+        if (!policy.request(self.options.gpu_tokens, self.prepared, self.drafter != null, stream) or mask.len > 0) {
+            if (self.profile) |*p| p.noteRead();
+            const draw_start = if (self.profile != null) prof.now() else 0;
+            const handle = self.ring.put(try self.draw(self.logits(cache), stream.sampling, position, mask));
+            if (self.profile) |*p| {
+                const end = prof.now();
+                p.host(.sampling, end - draw_start);
+                _ = p.step(end - decode_start);
+            }
+            return handle;
+        }
+        return self.ring.drawSync(.{ self, cache.logits, sample.drawHow(stream.sampling, position) }, drawFirstSlot);
     }
 
     fn queueFn(ptr: *anyopaque, stream: *lanes.Stream, what: be.Feed, position: u64) !u64 {
-        const self = cast(ptr);
-        const cache = try self.cacheOf(stream);
-        if (position != cache.len + 1 or cache.pending != null) return error.InvalidInklingPosition;
-        const token = switch (what) {
-            .handle => |h| try self.read(h),
-            .value => |v| v,
-        };
-        if (token >= self.vocab()) return error.InvalidInklingToken;
-        const generation = if (self.prepared) self.nextTapGeneration() else 0;
-        const taps: ?st.Ref = if (self.prepared) .{ .buf = self.scratch.taps.? } else null;
-        try fwd.run(self.model, &self.scratch, cache, &.{token}, .{ .taps = taps });
-        if (self.prepared) cache.tap = .{ .buf = self.scratch.taps, .start = @intCast(cache.len), .rows = 1, .gen = generation };
-        cache.len += 1;
-        return self.put(try self.draw(self.logits(cache), stream.sampling, position, &.{}));
+        return decode_steps.queue(cast(ptr), stream, what, position);
     }
-
-    fn read(self: *Metal, handle: u64) !u32 {
-        if (handle >= self.next) return error.InvalidInklingTokenHandle;
-        const token = self.tokens[handle % ring];
-        if (token >= self.vocab()) return error.InvalidInklingToken;
-        return token;
+    fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
+        return decode_steps.verify(cast(ptr), windows, out);
     }
 
     fn readFn(ptr: *anyopaque, handle: u64) !u32 {
-        return cast(ptr).read(handle);
+        const self = cast(ptr);
+        return self.ring.read(handle, self.vocab());
     }
 
     fn firstRowFn(ptr: *anyopaque, stream: *lanes.Stream) !lanes.LogprobRow {
         const self = cast(ptr);
+        try self.ring.drain();
         const l = self.logits(try self.cacheOf(stream));
-        return firstLogprobRow(l, self.tokens, self.next, stream.logprobs orelse 0);
-    }
-
-    fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
-        const self = cast(ptr);
-        const words = maskWords(self.model.config.text.vocab);
-        if (windows.len != out.len or windows.len > st.batch_rows) return error.InvalidInklingWindows;
-        var segments: [st.batch_rows]fwd.Segment = undefined;
-        var ids: [st.batch_rows]u32 = undefined;
-        var total: usize = 0;
-        var begun: usize = 0;
-        errdefer for (segments[0..begun]) |seg| seg.cache.rollback(self.model.queue) catch {};
-        for (windows, out, 0..) |w, o, i| {
-            const rows = w.rows();
-            if (rows == 0 or rows > st.window_rows or total + rows > st.batch_rows or w.parents != null or w.held != 0 or o.sampled.len != rows or o.drafts.len != rows - 1 or w.positions.len != rows) return error.UnsupportedInklingWindow;
-            if (w.masks.len != 0 and w.masks.len != rows * words) return error.InvalidInklingMasks;
-            const cache = try self.cacheOf(w.stream);
-            if (cache.pending != null) return error.InklingWindowAlreadyOpen;
-            for (w.positions, 0..) |p, r| if (p != cache.len + r + 1) return error.InvalidInklingPosition;
-            segments[i] = .{ .cache = cache, .rows = rows };
-            ids[total] = w.pending;
-            @memcpy(ids[total + 1 ..][0..w.tokens.len], w.tokens);
-            total += rows;
-        }
-        for (segments[0..windows.len]) |seg| {
-            try seg.cache.begin(self.model.queue, seg.rows);
-            begun += 1;
-        }
-        const generation = if (self.prepared) self.nextTapGeneration() else 0;
-        const taps: ?st.Ref = if (self.prepared) .{ .buf = self.scratch.taps.? } else null;
-        try fwd.runShared(self.model, &self.scratch, segments[0..windows.len], ids[0..total], .{ .all = true, .taps = taps });
-        const all = self.scratch.logits_all.slice(f32, total * self.vocab());
-        var base: usize = 0;
-        for (windows, out, segments[0..windows.len]) |w, o, seg| {
-            if (self.prepared) seg.cache.tap = .{ .buf = self.scratch.taps, .off = base * st.feature_row_bytes, .start = @intCast(seg.cache.len), .rows = seg.rows, .gen = generation };
-            @memcpy(o.drafts, w.tokens);
-            for (0..seg.rows) |r| {
-                const l = all[(base + r) * self.vocab() ..][0..self.vocab()];
-                const mask = maskRow(w.masks, words, r);
-                o.sampled[r] = try self.draw(l, w.stream.sampling, w.positions[r], mask);
-                if (o.rows.len == seg.rows) o.rows[r] = logprobRow(l, o.sampled[r], w.stream.logprobs orelse 0);
-            }
-            @memcpy(seg.cache.logits.slice(f32, self.vocab()), all[(base + seg.rows - 1) * self.vocab() ..][0..self.vocab()]);
-            base += seg.rows;
-        }
+        return draws.firstLogprobRow(l, self.ring.slice(), self.ring.next, stream.logprobs orelse 0);
     }
 
     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) !void {
         const self = cast(ptr);
+        try self.ring.drain();
         if (windows.len != paths.len) return error.InvalidInklingWindows;
         for (windows, paths) |w, path| {
             const cache = try self.cacheOf(w.stream);
-            for (path, 0..) |r, i| if (r != i) return error.UnsupportedInklingTree;
-            if (path.len == 0 or path.len > w.rows() or cache.pending == null or cache.pending.? != w.rows()) return error.UnsupportedInklingWindow;
-            try cache.commit(self.model.queue, path.len);
+            const rows = w.rows();
+            if (cache.pending == null or cache.pending.? != rows) return error.UnsupportedInklingWindow;
+            if (w.parents) |ps| {
+                if (ps.len != rows) return error.UnsupportedInklingWindow;
+                if (cache.pending_has_tree) {
+                    if (!std.mem.eql(i32, ps, cache.pending_parents[0..rows])) return error.UnsupportedInklingWindow;
+                } else if (!st.isChain(ps)) return error.UnsupportedInklingWindow;
+            }
+            try cache.commitPath(self.model.queue, path, &self.model.tree);
+            const last = path[path.len - 1];
+            if (cache.logits_gen == self.verify_gen) {
+                const all = self.scratch.logits_all.slice(f32, st.batch_rows * self.vocab());
+                @memcpy(cache.logits.slice(f32, self.vocab()), all[(cache.logits_base + last) * self.vocab() ..][0..self.vocab()]);
+            }
         }
     }
 
@@ -366,6 +383,7 @@ pub const Metal = struct {
 
     fn releaseFn(ptr: *anyopaque, stream: *lanes.Stream) void {
         const self = cast(ptr);
+        self.ring.drain() catch |err| if (!builtin.is_test) std.log.err("inkling2_loop flight at release: {s}", .{@errorName(err)});
         if (self.caches.fetchRemove(stream)) |entry| {
             const cache = entry.value;
             if (cache.pending != null) cache.rollback(self.model.queue) catch |err| std.log.err("inkling2_loop rollback at release: {s}", .{@errorName(err)});
@@ -377,17 +395,39 @@ pub const Metal = struct {
     }
 
     pub fn snapBytes(ptr: *anyopaque, at: u32) u64 {
-        _ = ptr;
-        return snapshot.bytes(at);
+        const self = cast(ptr);
+        return snapshot.bytes(at) + if (self.drafter) |d| d.snapBytes(at) else 0;
+    }
+
+    fn syncQueue(self: *Metal) !void {
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = self.model.queue.commandBuffer();
+        const e = cb.compute(.serial);
+        e.barrier();
+        e.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure()) |msg| {
+            std.log.err("inkling2_loop queue barrier: {s}", .{msg});
+            return error.GpuFailed;
+        }
     }
 
     pub fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
         const self = cast(ptr);
-        const cache = try self.cacheOf(@ptrCast(@alignCast(owner orelse return error.NoStream)));
+        try self.ring.drain();
+        const stream: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
+        const cache = try self.cacheOf(stream);
         if (cache.len != at or cache.pending != null) return error.SnapshotOutOfStep;
-        const snap = try self.gpa.create(snapshot.Snap);
+        if (self.prepared) try self.syncQueue();
+        const snap = try self.gpa.create(SavedSnap);
         errdefer self.gpa.destroy(snap);
-        snap.* = try snapshot.save(self.model.device, self.model.queue, cache);
+        snap.* = .{ .target = try snapshot.save(self.model.device, self.model.queue, cache) };
+        errdefer snap.target.free();
+        if (self.drafter) |d| {
+            snap.drafter = try d.saveSnap(stream, at, cache.tap, self.tap_gen);
+        }
         return snap;
     }
 
@@ -396,73 +436,36 @@ pub const Metal = struct {
     }
 
     pub fn snapDrop(ptr: *anyopaque, saved: *anyopaque) void {
-        const snap: *snapshot.Snap = @ptrCast(@alignCast(saved));
+        const snap: *SavedSnap = @ptrCast(@alignCast(saved));
         snap.free();
         cast(ptr).gpa.destroy(snap);
     }
 };
 
-/// A grammar mask's words a row: a bit a token of the tokenizer's vocabulary, padding included.
-fn maskWords(vocab: u32) usize {
-    return (@as(usize, vocab) + 31) / 32;
-}
-
-/// Row `r` of a window's masks, or none where the window has none.
-fn maskRow(masks: []const u32, words: usize, r: usize) []const u32 {
-    return if (masks.len == 0) &.{} else masks[r * words ..][0..words];
-}
-
-test "a window's masks step by the padded vocabulary's words" {
-    const words = maskWords(201024);
-    try std.testing.expectEqual(@as(usize, 6282), words);
-    var masks: [3 * 6282]u32 = @splat(0);
-    masks[2 * 6282] = 1;
-    try std.testing.expectEqual(@as(usize, 0), maskRow(&.{}, words, 2).len);
-    try std.testing.expectEqual(@as(u32, 0), maskRow(&masks, words, 1)[0]);
-    try std.testing.expect(lanes.grammar.allows(maskRow(&masks, words, 2), 0));
-    try std.testing.expect(!lanes.grammar.allows(maskRow(&masks, words, 1), 0));
-}
-
 fn gib(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / (1 << 30);
 }
 
-fn firstLogprobRow(l: []const f32, tokens: []const u32, next: usize, count: u8) lanes.LogprobRow {
-    std.debug.assert(tokens.len == ring and next > 0);
-    return logprobRow(l, tokens[(next - 1) % ring], count);
-}
-
-fn logprobRow(l: []const f32, pick: u32, count: u8) lanes.LogprobRow {
-    const top = lanes.logprob.max_top;
-    var most: f64 = -std.math.inf(f64);
-    for (l) |w| most = @max(most, w);
-    var sum: f64 = 0;
-    for (l) |w| sum += @exp(@as(f64, w) - most);
-    const lse: f32 = @floatCast(most + @log(sum));
-    var r: lanes.LogprobRow = .{ .token = pick, .logprob = l[pick] - lse, .count = 0 };
-    var filled: usize = 0;
-    for (l, 0..) |w, id| {
-        if (filled == top and w <= r.logprobs[top - 1] + lse) continue;
-        var at = @min(filled, top - 1);
-        while (at > 0 and w > r.logprobs[at - 1] + lse) : (at -= 1) {
-            r.ids[at] = r.ids[at - 1];
-            r.logprobs[at] = r.logprobs[at - 1];
+test "profiler reads TF_INK2_PROF from the process environment" {
+    const sys = @import("sys");
+    const name = "TF_INK2_PROF";
+    const previous = if (sys.getenv(name)) |raw| try std.testing.allocator.dupeSentinel(u8, raw, 0) else null;
+    defer {
+        if (previous) |saved| {
+            _ = sys.env.setenv(name, saved.ptr, 1);
+            std.testing.allocator.free(saved);
+        } else {
+            _ = sys.env.unsetenv(name);
         }
-        r.ids[at] = @intCast(id);
-        r.logprobs[at] = w - lse;
-        filled = @min(filled + 1, top);
     }
-    r.count = @min(count, top);
-    return r;
-}
-
-test "sampled first-token logprob uses the last written handle, not argmax" {
-    const logits = [_]f32{ 0, -1, -2, -3 };
-    var tokens: [ring]u32 = @splat(0);
-    tokens[2] = 3;
-    const row = firstLogprobRow(&logits, &tokens, 3, 0);
-    try std.testing.expectEqual(@as(u32, 3), row.token);
-    try std.testing.expect(std.math.isFinite(row.logprob));
-    const lse = @log(@as(f64, 1) + @exp(-@as(f64, 1)) + @exp(-@as(f64, 2)) + @exp(-@as(f64, 3)));
-    try std.testing.expectApproxEqAbs(@as(f32, -3) - @as(f32, @floatCast(lse)), row.logprob, 1e-6);
+    _ = sys.env.unsetenv(name);
+    try std.testing.expect(!try Metal.profilingEnabled());
+    _ = sys.env.setenv(name, "", 1);
+    try std.testing.expect(!try Metal.profilingEnabled());
+    _ = sys.env.setenv(name, "0", 1);
+    try std.testing.expect(!try Metal.profilingEnabled());
+    _ = sys.env.setenv(name, "1", 1);
+    try std.testing.expect(try Metal.profilingEnabled());
+    _ = sys.env.setenv(name, "bad", 1);
+    try std.testing.expectError(error.InvalidEnvironment, Metal.profilingEnabled());
 }
