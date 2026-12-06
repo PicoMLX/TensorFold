@@ -9,6 +9,8 @@ const Function = @import("module.zig").Function;
 const Stream = @import("stream.zig").Stream;
 const caps = @import("caps.zig");
 const affine = @import("launches/affine.zig");
+const nvfp4 = @import("launches/nvfp4.zig");
+const fp8 = @import("launches/fp8.zig");
 pub const dense = @import("launches/dense.zig");
 pub const item = @import("launches/matrix_item.zig");
 
@@ -48,6 +50,7 @@ const vision = @import("launches/vision.zig");
 const dense_text = @import("launches/dense_text.zig");
 pub const draft = @import("launches/draft.zig");
 pub const exl3 = @import("launches/exl3.zig");
+pub const dsv41 = @import("launches/dsv41.zig");
 
 pub const ConvArgs = conv.ConvArgs;
 pub const PlanArgs = plan.PlanArgs;
@@ -107,6 +110,10 @@ pub const Launcher = struct {
     affine: affine.Kernels,
     /// The BF16 dense GEMM (raw BF16 weights through the dot2 GEMM tile).
     dense: dense.Kernels,
+    /// ModelOpt NVFP4: one product kernel for a prompt's rows and a round's, weights decoded in flight.
+    nvfp4: nvfp4.Kernels,
+    /// ModelOpt FP8: the same product, E4M3 codes decoded in flight and one scale a projection.
+    fp8: fp8.Kernels,
     /// Flash Next's kernels: its residual streams, n-gram rows, indexer and sparse attention.
     fnx: flashnext.Fns,
     /// Nemotron's Mamba-2 mixer kernels.
@@ -117,6 +124,8 @@ pub const Launcher = struct {
     draft: draft.Fns,
     /// EXL3 projections for decode rows (exl3/exl3.hip).
     exl3: exl3.Fns,
+    /// DeepSeek-V4.1's indexer top-512 (deepseek_v41/topk512.hip).
+    dsv41: dsv41.Fns,
 
     const PlanFns = struct {
         kv_write: Function,
@@ -350,11 +359,14 @@ pub const Launcher = struct {
         l.mamba = try mamba.Fns.load(l.mods[@backingInt(kernels.Group.mamba)]);
         l.draft = try draft.Fns.load(l.mods[@backingInt(kernels.Group.draft)]);
         l.exl3 = try exl3.Fns.load(l.mods[@backingInt(kernels.Group.exl3)]);
+        l.dsv41 = try dsv41.Fns.load(l.mods[@backingInt(kernels.Group.dsv41)]);
         const tiles = l.mods[@backingInt(kernels.Group.affine_tiles)];
         const dot2 = l.mods[@backingInt(kernels.Group.affine_dot2)];
         const chip = caps.Caps.of(kernels.arch) orelse return error.Invalid;
         l.affine = try affine.Kernels.load(tiles, dot2, chip, choices.products);
         l.dense = try dense.Kernels.load(tiles, chip.act == .bf16, chip.matrix == .wmma12, choices.products.matrix);
+        l.nvfp4 = try nvfp4.Kernels.load(tiles);
+        l.fp8 = try fp8.Kernels.load(tiles);
         try l.affine.fillByteLut(r, dot2);
         l.fnx = try flashnext.Fns.load(l.mods[@backingInt(kernels.Group.flashnext)]);
         return l;

@@ -12,6 +12,7 @@ pub fn submit(ctx: *anyopaque, request: *const api.LearnRequest, sink: api.Learn
     if (h.learner == null) return error.Unsupported;
     if (request.audit != null and !h.learner.?.read_only_audit) return error.Unsupported;
     if (request.audit != null and h.stale.load(.acquire)) return error.Busy;
+    try @import("lane_activity.zig").restoreWork(h);
     h.lessons.append(h.gpa, .{ .request = request, .sink = sink }) catch return error.Busy;
     h.wake.signal(h.io);
 }
@@ -42,7 +43,7 @@ pub fn step(h: *LaneHost) void {
         const blocked = lesson.request.audit != null and h.stale.load(.acquire);
         h.unlock();
         if (blocked) {
-            const failed: api.LearnEvent = .{ .done = .{ .message = "AuditUnresolved" } };
+            const failed: api.LearnEvent = .{ .done = .{ .message = "AuditUnresolved", .before_begin = true } };
             return lesson.sink.event(lesson.sink.ctx, &failed);
         }
         learner.begin(learner.ctx, lesson.request, lesson.sink) catch |e| {
@@ -53,6 +54,7 @@ pub fn step(h: *LaneHost) void {
     }
     const s = learner.step(learner.ctx);
     if (s.changed) if (h.cache) |store| store.clear();
+    if (s.changed) for (h.scoped.slots.items) |x| x.store.clear(); // #2349: no scope keeps states of the old weights
     h.lesson_open = !s.done;
     // learn requests still come in, so the learner can try the put-back again; replies wait for it
     h.mutex.lockUncancelable(h.io);

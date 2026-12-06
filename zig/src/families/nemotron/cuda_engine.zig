@@ -34,6 +34,7 @@ pub const Options = struct {
     mtp: bool = true,
     graphs: bool = true,
     sampling: ?sampler.Sampling = null, // the rule the graphs compile in; null or temperature 0 decodes greedily
+    usage: ?*@import("cuda_usage.zig").Read = null,
     segments: usize = 1, // whole prompt chunks a call runs as staggered segments (1: one chunk at a time)
     carveout: ?*cuda.Carveout = null, // KV planes go to the display carveout first while it holds them
     slide: bool = false, // Sliding Weights asked for: refused for a checkpoint the learner cannot read
@@ -46,6 +47,11 @@ const prompt_hooks = @import("cuda_prompt_hooks.zig");
 pub const Cancel = prompt_hooks.Cancel;
 pub const Keep = prompt_hooks.Keep;
 pub const Taps = prompt_hooks.Taps;
+
+/// The one tap Nemotron gives: past its last layer, the final norm's rows its head and MTP head read.
+pub fn finalTap(c: Config) u32 {
+    return @intCast(c.layers);
+}
 
 /// Serial rounds a host keeps queued ahead of the one it reads.
 pub const lookahead = 4;
@@ -112,6 +118,7 @@ pub const Engine = struct {
     bound: *state.Seq = undefined, // the sequence the calls act on
     head: ?*Head = null,
     load_seconds: f64 = 0,
+    usage: ?*@import("cuda_usage.zig").Read = null,
     segments: usize = 1, // Options.segments
     seg: ?segs.Segments = null, // their streams and scratch, made at load (or when setSegments asks for more)
     carve: ?*cuda.Carveout = null, // Options.carveout; it outlives the engine
@@ -218,6 +225,12 @@ pub const Engine = struct {
             }) orelse return error.VisionRefused;
         }
         errdefer if (!keep_owner) if (e.vision) |v| v.deinit();
+        // a Transcribe checkpoint's audio encoder and its rows, loaded before the caches plan their memory
+        if (e.c.salm) {
+            const audio = @import("cuda_audio.zig");
+            e.audio = try audio.Audio.load(gpa, io, ctx.d, model_dir, audio.limitFor(opts.context orelse default_context), e.c.hidden);
+        }
+        errdefer if (!keep_owner) if (e.audio) |a| a.deinit();
         e.b = try state.Buffers.init(ctx.d, e.c, e.max_len, e.nch, e.carve);
         errdefer if (!keep_owner) e.b.deinit();
         try e.b.initShared(e.ops(), e.c);

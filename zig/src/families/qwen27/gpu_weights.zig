@@ -28,19 +28,27 @@ pub const mtp_file = "mtp-4bit.safetensors";
 pub const Weights = struct {
     allocator: std.mem.Allocator,
     layers: []Layer,
+    physical_layers: []Layer = &.{},
     embed: projection.Triple,
+    embed_bf16: ?Tensor = null,
     norm: Tensor,
     head: Linear,
     /// The draft head, once loadMtp read it; embed and head stay the target's.
     mtp: ?Mtp = null,
     owned: std.ArrayList(mtl.Buffer) = .empty,
     runs: std.ArrayList([]projection.Run) = .empty,
+    sn_runs: std.ArrayList([]@import("loop.zig").SnRun) = .empty,
+    mhc: []@import("loop.zig").MhcLayer = &.{},
 
     pub fn deinit(w: *Weights) void {
         for (w.owned.items) |b| b.deinit();
         w.owned.deinit(w.allocator);
         for (w.runs.items) |r| w.allocator.free(r);
         w.runs.deinit(w.allocator);
+        for (w.sn_runs.items) |r| w.allocator.free(r);
+        w.sn_runs.deinit(w.allocator);
+        if (w.mhc.len > 0) w.allocator.free(w.mhc);
+        if (w.physical_layers.len > 0) w.allocator.free(w.physical_layers);
         w.allocator.free(w.layers);
     }
 
@@ -52,7 +60,7 @@ pub const Weights = struct {
 };
 
 fn uniform(p: Linear) bool {
-    return p.bits == 4 and p.group == 64 and p.runs.len == 0;
+    return p.sn == null and p.bits == 4 and p.group == 64 and p.runs.len == 0;
 }
 
 /// Modules the graph reads only through repacked copies: their tensors stay in the files until load stages them.
@@ -376,6 +384,7 @@ fn decayLog(t: Tensor, shape: []const usize) !Tensor {
 /// Graph from `checkpoint`; each Linear is staged, repacked, dropped. `s` is the rank's share, `local` from `global`.
 pub fn load(allocator: std.mem.Allocator, device: mtl.Device, checkpoint: *const cp.Checkpoint, s: *const cfg.Shard, ws: *const widths.Widths) !Weights {
     const c = s.local;
+    if (c.looped) return @import("loop.zig").loadWeights(allocator, device, checkpoint, c, ws);
     const g = s.global;
     const prefix: []const u8 = if (checkpoint.has("language_model.model.embed_tokens.weight")) "language_model." else if (checkpoint.has("model.embed_tokens.weight")) "" else return error.MissingTextNamespace;
     if (checkpoint.has("language_model.model.embed_tokens.weight") and checkpoint.has("model.embed_tokens.weight")) return error.AmbiguousTextNamespace;
@@ -401,15 +410,17 @@ pub fn load(allocator: std.mem.Allocator, device: mtl.Device, checkpoint: *const
     defer allocator.free(stored_head);
     // a tied head repacks the embedding's bytes into its own lane buffers; the embedding keeps its file layout
     const head_module = try @import("tied_head.zig").module(g.tied_head, checkpoint.has(stored_head));
-    const head = try b.linear(&.{.{ .module = head_module, .n = g.vocab, .w = ws.head, .span = s.vocabRows() }}, g.hidden);
-    if (device.tensorUnits()) try laneOrder(allocator, device, layers, head);
+    var head = try b.linear(&.{.{ .module = head_module, .n = g.vocab, .w = ws.head, .span = s.vocabRows() }}, g.hidden);
+    if (device.tensorUnits()) {
+        if (try qkLayout(allocator, device)) markPlain(layers, &head);
+        try laneOrder(allocator, device, layers, head);
+    }
     return .{ .allocator = allocator, .layers = layers, .embed = embed, .norm = norm, .head = head, .owned = owned, .runs = runs };
 }
 
-/// The draft head from `checkpoint`, whose `mtp.*` tensors were added with `repacked` deferral; one rank, 4-bit g64.
+/// The draft head from `checkpoint` (`mtp.*` with `repacked` deferral); one rank, 4-bit g64 but the routed gates.
 pub fn loadMtp(w: *Weights, device: mtl.Device, checkpoint: *const cp.Checkpoint, s: *const cfg.Shard) !void {
     if (s.ranks != 1) return error.MtpNeedsOneRank;
-    if (s.local.moe()) return error.MtpNeedsDenseModel;
     if (s.global.tied_head) return error.MtpNeedsUntiedHead;
     const c = s.local;
     const prefix: []const u8 = if (checkpoint.has("language_model.mtp.norm.weight")) "language_model." else if (checkpoint.has("mtp.norm.weight")) "" else return error.MissingMtpHead;
@@ -418,12 +429,18 @@ pub fn loadMtp(w: *Weights, device: mtl.Device, checkpoint: *const cp.Checkpoint
     const ws: widths.Widths = .{ .allocator = w.allocator, .layers = &.{}, .embed = widths.uniform, .head = widths.uniform };
     const b = Builder{ .allocator = w.allocator, .device = device, .checkpoint = checkpoint, .prefix = prefix, .owned = &w.owned, .stage = &stage, .runs = &w.runs, .widths = &ws };
     const four: [widths.members]widths.Width = @splat(widths.uniform);
+    var head_widths = four;
+    if (c.moe()) { // the router and shared-expert gate at the width their own tensors declare, one for both
+        const rw = try headRouted(b, c);
+        head_widths[@backingInt(widths.Member.router)] = rw;
+        head_widths[@backingInt(widths.Member.shared_gate)] = rw;
+    }
     const head: Mtp = .{
         .norm_embed = try b.tensor("mtp.pre_fc_norm_embedding.weight", .bf16, &.{c.hidden}),
         .norm_hidden = try b.tensor("mtp.pre_fc_norm_hidden.weight", .bf16, &.{c.hidden}),
         // the input is [norm_embed(embed(token)), norm_hidden(hidden)]: embedding first, as the file's fc was trained
         .fc = try b.linear(&.{.{ .module = "mtp.fc", .n = c.hidden, .w = widths.uniform }}, 2 * c.hidden),
-        .layer = try b.block(s, "mtp.layers.0.", .attention, four),
+        .layer = try b.block(s, "mtp.layers.0.", .attention, head_widths),
         .norm = try b.tensor("mtp.norm.weight", .bf16, &.{c.hidden}),
     };
     if (device.tensorUnits()) {
@@ -436,8 +453,51 @@ pub fn loadMtp(w: *Weights, device: mtl.Device, checkpoint: *const cp.Checkpoint
     w.mtp = head;
 }
 
+/// Whether 4-bit g64 matrices stay in weight_layout for qk: a GPU that builds qk, unless TF_Q27_QK=0.
+pub fn qkLayout(allocator: std.mem.Allocator, device: mtl.Device) !bool {
+    if (!try @import("sys").environment.read(bool, "TF_Q27_QK", true)) return false;
+    if (lane.qk.available(allocator, device)) return true;
+    std.log.info("qwen27: this GPU's runtime compiler does not build qk; projections take tf_lane_reg", .{});
+    return false;
+}
+
+/// qk reads 4-bit g64 matrices as `projection.prepare` leaves them, so they skip the reorder and keep no copy.
+fn markPlain(layers: []Layer, head: *Linear) void {
+    for (layers) |*l| {
+        switch (l.mixer) {
+            .linear => |*g| for ([_]*Linear{ &g.qkv, &g.zba, &g.out }) |p| plainOne(p),
+            .attention => |*t| for ([_]*Linear{ &t.q, &t.kv, &t.out }) |p| plainOne(p),
+        }
+        plainOne(&l.gu);
+        plainOne(&l.down);
+    }
+    plainOne(head);
+}
+
+/// Mixed stacks keep their members in reg order: quantRuns takes them a row a launch on the lane kernels.
+fn plainOne(p: *Linear) void {
+    if (p.runs.len == 0 and p.raw == null and p.bits == 4 and p.group == 64 and p.n % 32 == 0) p.plain = true;
+}
+
+/// The head's router and shared-expert gate width, read from their tensors' shapes (mtp_widths.zig), refused unequal.
+fn headRouted(b: Builder, c: cfg.Config) !widths.Width {
+    const mw = @import("mtp_widths.zig");
+    var got: [2]mw.Width = undefined;
+    for ([_]widths.Member{ .router, .shared_gate }, &got) |m, *w| {
+        var t: [2]Tensor = undefined;
+        for ([_][]const u8{ ".weight", ".scales" }, &t) |suffix, *x| {
+            const name = try std.mem.concat(b.allocator, u8, &.{ "mtp.layers.0.", widths.leaf(c, m), suffix });
+            defer b.allocator.free(name);
+            x.* = try b.get(name);
+        }
+        w.* = try mw.declared(c.hidden, t[0].shape[0..t[0].rank], t[1].shape[0..t[1].rank]);
+    }
+    const r = try mw.routed(got[0], got[1], &widths.routed_bits, widths.routed_group);
+    return .{ .bits = r.bits, .group = r.group };
+}
+
 /// Tensor-unit projections leave load in lane_projection.reg_layout, the order quant_gpu's reg kernel reads.
-fn laneOrder(a: std.mem.Allocator, device: mtl.Device, layers: []const Layer, head: Linear) !void {
+pub fn laneOrder(a: std.mem.Allocator, device: mtl.Device, layers: []const Layer, head: Linear) !void {
     var jobs: std.ArrayList(lane.Order) = .empty;
     defer jobs.deinit(a);
     for (layers) |l| {
@@ -448,14 +508,14 @@ fn laneOrder(a: std.mem.Allocator, device: mtl.Device, layers: []const Layer, he
         for (list) |p| try regJobs(a, &jobs, p);
     }
     try regJobs(a, &jobs, head);
-    try lane.regOrder(device, jobs.items);
+    if (jobs.items.len > 0) try lane.regOrder(device, jobs.items);
 }
 
 /// 4-, 5-, and 6-bit g64 matrices take the reg kernel; other widths keep lane_projection.weight_layout.
 fn regJobs(a: std.mem.Allocator, jobs: *std.ArrayList(lane.Order), p: Linear) std.mem.Allocator.Error!void {
     for (p.runs) |r| try regJobs(a, jobs, r.linear);
     const reg_bits = p.bits == 4 or p.bits == 5 or p.bits == 6;
-    if (p.runs.len == 0 and reg_bits and p.group == 64 and p.n % 32 == 0) try jobs.append(a, .{ .w = .{ .buf = p.words.buffer, .off = p.words.offset }, .n = p.n, .k = p.k, .bits = p.bits });
+    if (p.runs.len == 0 and !p.plain and reg_bits and p.group == 64 and p.n % 32 == 0) try jobs.append(a, .{ .w = .{ .buf = p.words.buffer, .off = p.words.offset }, .n = p.n, .k = p.k, .bits = p.bits });
 }
 
 /// A borrowed quantized tensor as the row kernels' matrix.

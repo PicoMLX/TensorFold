@@ -61,6 +61,7 @@ pub const Server = struct {
     text: model_text.Text,
     config: Config,
     voices: @import("drama_voice_store.zig").Store = .{},
+    zonos: ?*@import("zonos_speech.zig").State = null, // a ZONOS3 Mini release's voices; Drama 3's stay in `voices`
     keys: ?*auth.Store,
     late_system: []const u8 = "system",
     needs_user_after_tool: bool = false,
@@ -77,6 +78,8 @@ pub const Server = struct {
     eos: []const u32 = &.{},
     think_close: []const u32 = &.{},
     think_close_end: ?u32 = null,
+    /// Template's empty system turn prefix (`<|im_start|>system\n<|im_end|>\n`), stripped when Folded Memory fires.
+    empty_system_prefix: []const u32 = &.{},
     metrics: metrics.Metrics,
     /// Scheduler load the engine publishes as it works, and this server's identity and activity (load_ledger.zig).
     load: api.load_ledger.Ledger,
@@ -85,6 +88,8 @@ pub const Server = struct {
     ws_cache_bytes: std.atomic.Value(usize) = .init(0), // Responses socket cache bytes (ws_cache.zig)
     tool_ids: @import("ids.zig").Key, // every tool-call id's and cache salt's key: the config's, else this server's own
     next_id: std.atomic.Value(u64) = .init(1),
+    /// #2349: handover scopes this server made or imported, by id and token digest.
+    handovers: @import("handover.zig").Registry = .{},
     /// Connections open now; a stop waits for them before freeing what they read.
     open_connections: std.atomic.Value(u32) = .init(0),
     /// Open connections by remote address, for the per-address share of the slots.
@@ -109,6 +114,8 @@ pub const Server = struct {
     /// The facts the learner was taught and whether the weights recall them.
     slide: slide_graph.Graph,
     teacher: slide_lesson.Teacher, // what every Sliding Weights lesson shares: keep prompts, the turn's end
+    /// Non-blocking in-flight chat learner for Folded Memory Weights v5 (started when --slide is on).
+    inflight: @import("slide_inflight.zig").Worker = .{},
     /// The folder's snapshot made or hashed whole by this process (under teacher.learning): later lessons trust it.
     snapshot_checked: bool = false,
     /// Cortheon's web reader and what replies hid from their clients; null without --cortheon.
@@ -123,6 +130,7 @@ pub const Server = struct {
     }
 
     pub fn init(gpa: Allocator, io: std.Io, engine: api.Engine, text: model_text.Text, config: Config, keys: ?*auth.Store) !*Server {
+        if (config.handover) try @import("handover.zig").platform(); // before anything is made: Windows refuses it
         const tool_ids = if (config.tool_id_key) |key| key.take() else try @import("ids.zig").Key.random(io);
         const srv = try gpa.create(Server);
         srv.* = .{ .tool_ids = tool_ids, .gpa = gpa, .io = io, .engine = engine, .info = engine.info(), .text = text, .config = config, .keys = keys, .metrics = .{ .gpa = gpa, .phases = config.phase_metrics }, .load = .init(io), .store = .{ .gpa = gpa }, .arena = .init(gpa), .slide = .init(gpa, io, config.slide_graph), .teacher = .init(gpa) };
@@ -135,7 +143,7 @@ pub const Server = struct {
             log.line("--vision: marker token {d} is not an added token in this tokenizer; image and video input cannot be served safely", .{id});
             return error.InvalidVisionMarkers;
         };
-        srv.video_decoder = @import("input_types.zig").decodes(srv.info.vision); // no decoder: video parts are a 400, never a 500
+        try @import("input_types.zig").start(srv); // the video decoder and the audio locator's token
         try @import("speech_voices.zig").start(srv, gpa, io, config);
         if (!srv.info.capability(.text_generation)) {
             if (config.cortheon) return error.CortheonRequiresTextGeneration;
@@ -169,12 +177,23 @@ pub const Server = struct {
             const template_images = templateImages(srv);
             if (!template_images) log.line("warning: --vision: the chat template writes no image placeholder for an image part, so image requests will fail; serve with --chat-template naming a template that has an image path", .{});
         }
-        if (text.tokenId(if (minimax) reply_text.mm_markers.close else "</think>")) |end| {
+        // Inkling 2's forced budget close ends the thought message and opens the model's text channel.
+        if (@import("chat_inkling2.zig").enabled(srv)) {
+            const end = text.tokenId("<|end_message|>");
+            const message = text.tokenId("<|message_model|>");
+            const content = text.tokenId("<|content_text|>");
+            if (end != null and message != null and content != null) {
+                srv.think_close = try a.dupe(u32, &.{ end.?, message.?, content.? });
+                srv.think_close_end = end;
+            } else srv.info.thinking_budget = false;
+        } else if (text.tokenId(if (minimax) reply_text.mm_markers.close else "</think>")) |end| {
             const lead = try text.encode(a, "\n", false);
             const trail = try text.encode(a, "\n\n", false);
             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
             srv.think_close_end = end;
         }
+        // the header a memory prompt strips, encoded only where the engine serves learning
+        if (srv.info.folded_memory) srv.empty_system_prefix = text.encode(a, "<|im_start|>system\n<|im_end|>\n", false) catch &.{};
         srv.info.thinking_applicable = srv.close_id != null;
         srv.info.thinking_switch = try @import("prompt.zig").thinkingSwitch(srv);
         if (srv.info.prefill_step > 0) {
@@ -183,6 +202,7 @@ pub const Server = struct {
             var step: [32]u8 = undefined;
             log.line("prompt chunks of up to {s} tokens, cut at replies {d}+ tokens apart", .{ live.commas(&step, srv.info.prefill_step), srv.chunks.min_chunk });
         }
+        if (srv.info.folded_memory) srv.inflight.start(gpa, io, srv);
         return srv;
     }
 
@@ -192,7 +212,9 @@ pub const Server = struct {
     }
 
     pub fn deinit(srv: *Server) void {
+        srv.inflight.shutdown(); // drain any pending in-flight chat learning before engine/slide tear down
         srv.background_jobs.shutdown(srv); // they stop and end before the engine, store and counts they use go
+        srv.handovers.deinit(srv.gpa); // once nothing in flight can check a handover; the rest leaves srv unusable
         srv.load.detach(false); // an engine still attached is still open: it stops writing before anything here frees
         srv.stopKeepalive();
         if (srv.grammars) |g| g.close();
@@ -272,6 +294,12 @@ pub const Server = struct {
         return if (std.mem.eql(u8, srv.info.name, "lanes") and srv.config.identity.backend.len > 0) srv.config.identity.backend else srv.info.name;
     }
 
+    /// A required or named tool_choice with no token grammar: refused before any prompt work (chat.prepare).
+    pub fn admitToolChoice(srv: *Server, cx: *Cx, f: Value, has_tools: bool) errors.Refused!void {
+        const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
+        if (has_tools and required and !srv.info.capability(.structures)) return cx.fail(.request, "backend '{s}' cannot enforce tool_choice \"required\" or a named function: it has no token grammar support; send \"auto\" or \"none\"", .{srv.backendName()});
+    }
+
     /// The grammar a request asks for, or its refusal when the engine cannot enforce it.
     pub fn checkFeatures(srv: *Server, cx: *Cx, f: Value, has_tools: bool, thinking: bool, prompt_ids: []const u32, tools: []const Value, request: *api.Request) errors.Refused!void {
         _ = prompt_ids;
@@ -280,7 +308,7 @@ pub const Server = struct {
         const one_call = if (f.get("tool_call_single")) |x| x.truthy() else false;
         const all = has_tools and !required and (tool_grammar.autoAllEnv() catch return cx.fail(.server, "invalid TF_DSV41_TOOL_GRAMMAR: expected 0 or 1", .{}));
         if (has_tools and required) {
-            if (!srv.info.capability(.structures)) return cx.fail(.request, "backend '{s}' cannot enforce tool_choice \"required\" or a named function: it has no token grammar support; send \"auto\" or \"none\"", .{srv.backendName()});
+            try srv.admitToolChoice(cx, f, has_tools);
             request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
         } else if (has_tools and srv.info.capability(.structures) and tool_grammar.autoWanted(tools, all) and srv.grammarCompiler() != null) {
             // auto with a strict tool (any, TENSORFOLD_TOOL_GRAMMAR=1): text or calls; no grammar library, no grammar
@@ -320,7 +348,7 @@ pub const Server = struct {
         var err: [512]u8 = undefined;
         const compiled = c.compile(srv.io, @fromBackingInt(@intCast(@backingInt(kind))), text, &err) catch
             return cx.fail(.request, "{s}: the grammar cannot be enforced: {s}", .{ field, std.mem.sliceTo(&err, 0) });
-        return .{ .kind = kind, .field = field, .text = text, .after = if (thinking) srv.text.tokenId(srv.markers.close) else null, .compiler = c, .compiled = compiled };
+        return .{ .kind = kind, .field = field, .text = text, .after = if (thinking) (if (@import("chat_inkling2.zig").enabled(srv)) srv.think_close_end else srv.close_id) else null, .compiler = c, .compiled = compiled };
     }
 
     /// grammar_budget: a boolean; true keeps a grammar's reply completable within max_tokens (none without a grammar).
@@ -348,7 +376,7 @@ pub const Server = struct {
         const a = srv.arena.allocator();
         problem.* = blk: {
             const dir = std.Io.Dir.cwd();
-            const tok = dir.readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "tokenizer.json" }) catch break :blk "out of memory", a, .limited(256 << 20)) catch break :blk "the checkpoint has no tokenizer.json";
+            const tok = srv.config.release_tokenizer_json orelse (dir.readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "tokenizer.json" }) catch break :blk "out of memory", a, .limited(256 << 20)) catch break :blk "the checkpoint has no tokenizer.json");
             const cfg_text = dir.readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "config.json" }) catch break :blk "out of memory", a, .limited(16 << 20)) catch break :blk "the checkpoint has no config.json";
             const cfg = switch (json.parse(a, cfg_text) catch break :blk "out of memory") {
                 .ok => |v| v,

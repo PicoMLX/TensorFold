@@ -8,9 +8,14 @@ const ops = @import("ops.zig");
 const attention = @import("kernels.zig");
 const modelopt = @import("modelopt.zig");
 const loop_math = @import("loop_math_cuda.zig");
+const round = @import("loop_round.zig");
+const dspark = @import("dspark.zig");
+const kept_state = @import("kept_state.zig");
 
 pub const prompt_rows: usize = 2048;
 pub const window_rows: usize = 16;
+/// A shared forward's rows at most: several streams' windows in one pass (loop_round.zig).
+pub const round_rows: usize = 128;
 
 pub const Kernels = struct {
     glue: ops.Kernels,
@@ -19,8 +24,13 @@ pub const Kernels = struct {
     loop: loop_math.Kernels,
     sample_mod: cuda.Module,
     draws: cuda.sample.Draws,
-
+    tfq3: ?cuda.tfq3.Kernels = null,
+    tfq5: ?cuda.tfq5.Kernels = null,
+    draft: ?dspark.Kernels = null,
     pub fn load(ctx: *const cuda.Context) !Kernels {
+        return loadWith(ctx, false, false, 0, 0, 0);
+    }
+    pub fn loadWith(ctx: *const cuda.Context, has_tfq3: bool, has_tfq5: bool, hidden: usize, topk: usize, expert_inter: usize) !Kernels {
         const d = ctx.d;
         var glue = try ops.Kernels.load(d);
         errdefer glue.unload();
@@ -33,6 +43,22 @@ pub const Kernels = struct {
         errdefer lm.unload();
         var sample_mod = try cuda.Module.load(d, cuda.kernels.sample);
         errdefer sample_mod.unload();
+        var tfq3: ?cuda.tfq3.Kernels = null;
+        errdefer if (tfq3) |*tk| tk.unload();
+        if (has_tfq3) {
+            var tk = try cuda.tfq3.Kernels.load(d);
+            errdefer tk.unload();
+            try tk.reserve(256 * hidden, 0, 256 * topk * expert_inter);
+            tfq3 = tk;
+        }
+        var tfq5: ?cuda.tfq5.Kernels = null;
+        errdefer if (tfq5) |*tk| tk.unload();
+        if (has_tfq5) {
+            var tk = try cuda.tfq5.Kernels.load(d);
+            errdefer tk.unload();
+            try tk.reserveMoe(256 * topk * expert_inter);
+            tfq5 = tk;
+        }
         return .{
             .glue = glue,
             .attn = attn,
@@ -40,11 +66,15 @@ pub const Kernels = struct {
             .loop = lm,
             .sample_mod = sample_mod,
             .draws = try cuda.sample.Draws.resolve(sample_mod),
+            .tfq3 = tfq3,
+            .tfq5 = tfq5,
         };
     }
-
     pub fn deinit(k: *Kernels) void {
+        if (k.tfq5) |*tk| tk.unload();
+        if (k.tfq3) |*tk| tk.unload();
         k.sample_mod.unload();
+        if (k.draft) |*draft| draft.unload();
         k.loop.unload();
         k.moe.unload();
         k.attn.unload();
@@ -66,7 +96,7 @@ const Scratch = struct {
     bank0: u64,
     bank1: u64,
     raw: u64, // three FP32 AR/gate rows per token
-    zeta: u64, // a gate's 64 BF16 bottleneck values per token, between its down and up halves
+    zeta: u64, // each of a site's 3 gates' 64 BF16 bottleneck values per token, between its down and up halves
     messages: u64, // four FP32 message rows per token
     normalized: u64, // three BF16 rows per token
     t: u64,
@@ -94,17 +124,24 @@ const Scratch = struct {
     moe_scratch: u64,
     hidden: u64,
     logits: u64,
-    backup: u64,
-    hist: u64,
+    taps: u64 = 0, // allocated only when a DSpark drafter attaches
 };
 
-/// A stream's state (every visit's K/V rows and conv states, its rewind sites); at most `max_slots`, one in use.
-const Slot = struct { cache: cuda.DeviceBuffer, sites: cuda.DeviceBuffer };
+/// A stream's rewind sites, its window's backup and history; its cache (K/V rows, conv states) is in Model.caches.
+pub const Slot = struct { sites: cuda.DeviceBuffer, backup: cuda.DeviceBuffer, hist: cuda.DeviceBuffer };
 pub const max_slots = 16;
-
-/// The bytes a slot's allocations ask for: the cache layout and four rewind sites a visit.
-pub fn slotAllocs(layout: *const loop.CacheLayout, n_visits: u32) [2]usize {
-    return .{ @intCast(layout.bytes), @as(usize, n_visits) * 4 * @sizeOf(ops.RewindSite) };
+pub const tap_layers = [4]u32{ 5, 23, 41, 48 };
+/// Latest shared-forward row mapping; serves target features without copying the whole prompt.
+pub const FeaturePart = struct { slot: usize, p0: usize, row0: usize, n: usize };
+pub const FeatureView = struct { buffer: u64, offset: usize, row_bytes: usize };
+/// A slot's allocation sizes: its stride in Model.caches, four rewind sites a visit, its backup and history.
+pub fn slotAllocs(layout: *const loop.CacheLayout, w: *const weights_.Weights) [4]usize {
+    const c = w.c.text;
+    const kv: usize = @as(usize, c.local.kv) * c.local.dim;
+    const visits: usize = w.p.n_visits;
+    const cache: usize = std.mem.alignForward(usize, @intCast(layout.bytes), 256);
+    const backup: usize = @intCast(layout.bytes - layout.at(0).conv_offset);
+    return .{ cache, visits * 4 * @sizeOf(ops.RewindSite), backup, visits * (2 * kv + 2 * c.hidden) * window_rows * 4 };
 }
 
 pub const Model = struct {
@@ -113,47 +150,144 @@ pub const Model = struct {
     w: *const weights_.Weights,
     context: usize,
     layout: loop.CacheLayout,
+    caches: cuda.DeviceBuffer = undefined, // every slot's cache, slot i at i * slotAllocs()[0]: a slot is an offset
     slots: [max_slots]Slot = undefined,
     n_slots: usize = 0,
-    slot: usize = 0, // the slot forwards, snapshots and rewinds use; forwards share the scratch
-    recorded: ?usize = null, // the slot whose window `backup` and `hist` hold
+    slot: usize = 0, // the slot snapshots and rewinds use; forwards share the scratch
+    recorded: [max_slots]bool = @splat(false), // slots whose `backup` and `hist` hold their last window
     s: Scratch = undefined,
+    taps_buf: ?cuda.DeviceBuffer = null,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
+    taps: u64 = 0,
+    dflash2_active: bool = false,
+    dflash2_taps_buf: ?cuda.DeviceBuffer = null,
+    feature_parts: [max_slots]FeaturePart = undefined,
+    feature_count: usize = 0,
+    graphs: @import("loop_graphs.zig").Graphs = .{},
 
-    fn slotBase(m: *const Model) u64 {
-        return m.slots[m.slot].cache.ptr;
+    /// Bytes between two slots' caches in `caches`.
+    pub fn stride(m: *const Model) usize {
+        return slotAllocs(&m.layout, m.w)[0];
+    }
+    /// The current forward's four normalized hidden-state taps, packed [row][tap][hidden] BF16.
+    pub fn prepareDFlashTaps(m: *Model) !void {
+        if (m.taps != 0) return error.TapsAlreadyPrepared;
+        m.dflash2_taps_buf = try cuda.DeviceBuffer.alloc(m.d, prompt_rows * tap_layers.len * m.w.c.text.hidden * 2);
+        m.taps = m.dflash2_taps_buf.?.ptr;
+    }
+    pub fn clearDFlashTaps(m: *Model) void {
+        m.taps = 0;
+        m.feature_count = 0;
+        m.dflash2_active = false;
+        m.graphs.release(&m.dflash2_taps_buf, "the target's DFlash2 tap buffer still had pending readers");
+    }
+    pub fn tapRowBytes(m: *const Model) usize {
+        return tap_layers.len * m.w.c.text.hidden * 2;
+    }
+    /// One pitched copy leaves all four taps in the drafter's row-major layout on the target stream.
+    pub fn captureTap(m: *Model, s: cuda.Stream, src: u64, rows: usize, row0: usize, channel: usize) !void {
+        if (m.taps == 0 or channel >= tap_layers.len or rows == 0 or row0 > prompt_rows or rows > prompt_rows - row0) return error.BadTapCapture;
+        const width = m.w.c.text.hidden * 2;
+        const transfer: cuda.abi.Memcpy2D = .{
+            .src = src,
+            .src_pitch = width,
+            .dst = m.taps + row0 * m.tapRowBytes() + channel * width,
+            .dst_pitch = m.tapRowBytes(),
+            .width = width,
+            .height = rows,
+        };
+        try m.d.check(m.d.api.cuMemcpy2DAsync_v2(&transfer, s.handle), "cuMemcpy2DAsync target DFlash2 tap");
+    }
+    /// Features are valid only for the requested contiguous rows of the most recent shared forward on this stream.
+    pub fn tapFeatures(m: *const Model, slot: usize, start: usize, count: usize) !FeatureView {
+        if (m.taps == 0 or count == 0) return error.DraftFeaturesUnsupported;
+        for (m.feature_parts[0..m.feature_count]) |part| {
+            if (part.slot != slot) continue;
+            if (start < part.p0 or start - part.p0 > part.n or count > part.n - (start - part.p0)) return error.DraftFeatureRows;
+            const row = part.row0 + (start - part.p0);
+            return .{ .buffer = m.taps, .offset = row * m.tapRowBytes(), .row_bytes = m.tapRowBytes() };
+        }
+        return error.DraftFeatureStream;
+    }
+    pub fn slotBase(m: *const Model) u64 {
+        return m.caches.ptr + m.slot * m.stride();
     }
 
-    /// Allocates slots until `n` exist, each with zeroed conv states and its own rewind sites.
+    /// Grows to `n` slots as one transaction: caches, moved slots' site tables and new slots staged, fenced, then live.
     pub fn addSlots(m: *Model, s: cuda.Stream, n: usize) !void {
         if (n > max_slots) return error.TooManySlots;
-        const keep = m.slot;
-        defer m.slot = keep;
-        const kv: usize = @as(usize, m.w.c.text.local.kv) * m.w.c.text.local.dim;
-        var sites: [config.max_visits * 4]ops.RewindSite = undefined;
-        while (m.n_slots < n) {
-            var slot = try m.newSlot();
-            errdefer for ([2]*cuda.DeviceBuffer{ &slot.sites, &slot.cache }) |b| b.free();
-            m.slots[m.n_slots] = slot;
-            m.slot = m.n_slots;
-            for (0..m.w.p.n_visits) |v| for (0..4) |site| {
-                const c = if (site < 2) kv else m.w.c.text.hidden;
-                const hist = m.histOf(@intCast(v), site) - m.s.hist;
-                sites[v * 4 + site] = .{ .state = m.convOf(@intCast(v), site), .hist = @intCast(hist), .backup = @intCast(m.backupOf(@intCast(v), site)), .c = @intCast(c) };
-            };
-            try m.upload(s, slot.sites.ptr, std.mem.sliceAsBytes(sites[0 .. m.w.p.n_visits * 4]));
-            try m.reset(s);
-            try s.synchronize();
-            m.n_slots += 1;
+        if (n <= m.n_slots) return;
+        const old = m.n_slots;
+        const st = m.stride();
+        var fresh: [max_slots]Slot = undefined;
+        var made: usize = 0;
+        errdefer for (fresh[0..made]) |*x| freeSlot(x);
+        while (old + made < n) : (made += 1) fresh[made] = try m.newSlot();
+        var moved: [max_slots]cuda.DeviceBuffer = undefined; // the old slots' site tables, at their new addresses
+        var remade: usize = 0;
+        errdefer for (moved[0..remade]) |*b| b.free();
+        while (remade < old) : (remade += 1) moved[remade] = try cuda.DeviceBuffer.alloc(m.d, slotAllocs(&m.layout, m.w)[1]);
+        var caches = try cuda.DeviceBuffer.alloc(m.d, n * st);
+        errdefer caches.free();
+        errdefer cuda.completion.drain(m.d, s, "inkling2: a failed slot grow did not drain"); // before any staged free
+        if (old > 0) try m.copy(s, caches.ptr, m.caches.ptr, old * st);
+        const conv0 = m.layout.at(0).conv_offset;
+        for (0..n) |i| {
+            const base = caches.ptr + i * st;
+            if (i < old) {
+                try m.uploadSites(s, base, moved[i].ptr);
+            } else {
+                try m.uploadSites(s, base, fresh[i - old].sites.ptr);
+                try m.zeros(s, base + conv0, m.layout.bytes - conv0);
+            }
         }
+        try s.synchronize();
+        m.graphs.drop();
+        if (old > 0) m.caches.free(); // commit: nothing below can fail
+        m.caches = caches;
+        for (m.slots[0..old], moved[0..old]) |*slot, b| {
+            slot.sites.free();
+            slot.sites = b;
+        }
+        @memcpy(m.slots[old..n], fresh[0..made]);
+        m.n_slots = n;
     }
 
-    /// A slot's two allocations, sized by slotAllocs: its cache and its rewind-site table.
+    /// Startup, before any stream runs: frees every slot, so the next grow allocates the final arena alone.
+    pub fn dropSlots(m: *Model, s: cuda.Stream) !void {
+        if (m.n_slots == 0) return;
+        try s.synchronize();
+        m.graphs.drop();
+        for (m.slots[0..m.n_slots]) |*x| freeSlot(x);
+        m.caches.free();
+        m.n_slots = 0;
+    }
+
+    /// A slot's rewind sites (its cache at `base`) into the table at `dst`.
+    fn uploadSites(m: *const Model, s: cuda.Stream, base: u64, dst: u64) !void {
+        const kv: usize = @as(usize, m.w.c.text.local.kv) * m.w.c.text.local.dim;
+        const conv0 = m.layout.at(0).conv_offset;
+        var sites: [config.max_visits * 4]ops.RewindSite = undefined;
+        for (0..m.w.p.n_visits) |v| for (0..4) |site| {
+            const c = if (site < 2) kv else m.w.c.text.hidden;
+            const state = m.convAt(base, @intCast(v), site);
+            sites[v * 4 + site] = .{ .state = state, .hist = @intCast(histOffset(m, @intCast(v), site)), .backup = @intCast(state - (base + conv0)), .c = @intCast(c) };
+        };
+        try m.upload(s, dst, std.mem.sliceAsBytes(sites[0 .. m.w.p.n_visits * 4]));
+    }
+
+    /// A slot's own allocations, sized by slotAllocs: its rewind-site table, window backup and history.
     pub fn newSlot(m: *const Model) !Slot {
-        const sizes = slotAllocs(&m.layout, m.w.p.n_visits);
-        var cache = try cuda.DeviceBuffer.alloc(m.d, sizes[0]);
-        errdefer cache.free();
-        return .{ .cache = cache, .sites = try cuda.DeviceBuffer.alloc(m.d, sizes[1]) };
+        const sizes = slotAllocs(&m.layout, m.w);
+        var sites = try cuda.DeviceBuffer.alloc(m.d, sizes[1]);
+        errdefer sites.free();
+        var backup = try cuda.DeviceBuffer.alloc(m.d, sizes[2]);
+        errdefer backup.free();
+        const hist = try cuda.DeviceBuffer.alloc(m.d, sizes[3]);
+        return .{ .sites = sites, .backup = backup, .hist = hist };
+    }
+    pub fn freeSlot(slot: *Slot) void {
+        for ([3]*cuda.DeviceBuffer{ &slot.hist, &slot.backup, &slot.sites }) |b| b.free();
     }
 
     fn alloc(m: *Model, bytes: usize) !u64 {
@@ -162,12 +296,11 @@ pub const Model = struct {
         try m.buffers.append(m.gpa, b);
         return b.ptr;
     }
-
-    fn upload(m: *const Model, s: cuda.Stream, dst: u64, bytes: []const u8) !void {
+    pub fn upload(m: *const Model, s: cuda.Stream, dst: u64, bytes: []const u8) !void {
         try cuda.copy_source.enqueue(m.d, dst, bytes, s);
     }
 
-    fn copy(m: *const Model, s: cuda.Stream, dst: u64, src: u64, bytes: usize) !void {
+    pub fn copy(m: *const Model, s: cuda.Stream, dst: u64, src: u64, bytes: usize) !void {
         try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, s.handle), "cuMemcpyDtoDAsync");
     }
 
@@ -175,41 +308,47 @@ pub const Model = struct {
         try m.d.check(m.d.api.cuMemsetD8Async(ptr, 0, bytes, s.handle), "cuMemsetD8Async");
     }
 
-    fn layerGeometry(m: *const Model, layer: u32) attention.Layer {
+    pub fn layerGeometry(m: *const Model, layer: u32) attention.Layer {
         return if (config.isGlobal(layer))
             attention.Layer.global(@intCast(m.context))
         else
             attention.Layer.sliding(m.w.c.text.window, @intCast(@min(prompt_rows, m.context)));
     }
 
-    fn cacheOf(m: *const Model, visit: u32) attention.Cache {
+    pub fn cacheOf(m: *const Model, visit: u32) attention.Cache {
         const slot = m.layout.at(visit);
         const base = m.slotBase() + slot.kv_offset;
         return .{ .k = base, .v = base + slot.kv_bytes / 2 };
     }
 
-    fn convOf(m: *const Model, visit: u32, site: usize) u64 {
+    pub fn convOf(m: *const Model, visit: u32, site: usize) u64 {
+        return m.convAt(m.slotBase(), visit, site);
+    }
+
+    /// A conv site's state in the slot cache at `base`.
+    fn convAt(m: *const Model, base: u64, visit: u32, site: usize) u64 {
         const c = m.w.c.text;
         const kv: usize = @as(usize, c.local.kv) * c.local.dim;
         const h: usize = c.hidden;
         const widths = [4]usize{ kv, kv, h, h };
-        var at = m.slotBase() + m.layout.at(visit).conv_offset;
+        var at = base + m.layout.at(visit).conv_offset;
         for (0..site) |i| at += 3 * widths[i] * 4;
         return at;
     }
 
-    fn histOf(m: *const Model, visit: u32, site: usize) u64 {
+    pub fn histOf(m: *const Model, visit: u32, site: usize) u64 {
+        return m.slots[m.slot].hist.ptr + histOffset(m, visit, site);
+    }
+
+    /// A conv site's rows in a slot's history, bytes from its start.
+    fn histOffset(m: *const Model, visit: u32, site: usize) usize {
         const c = m.w.c.text;
         const kv: usize = @as(usize, c.local.kv) * c.local.dim;
         const h: usize = c.hidden;
         const widths = [4]usize{ kv, kv, h, h };
-        var at = m.s.hist + visit * window_rows * (2 * kv + 2 * h) * 4;
+        var at: usize = visit * window_rows * (2 * kv + 2 * h) * 4;
         for (0..site) |i| at += window_rows * widths[i] * 4;
         return at;
-    }
-
-    fn backupOf(m: *const Model, visit: u32, site: usize) usize {
-        return m.convOf(visit, site) - (m.slotBase() + m.layout.at(0).conv_offset);
     }
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize) !Model {
@@ -233,20 +372,19 @@ pub const Model = struct {
         const local_slots = attention.slotsFor(local, context);
         const global_slots = attention.slotsFor(global, context);
         const part_slots = @max(rows * c.local.q * local_slots, rows * c.global.q * global_slots);
-        const hist_values = @as(usize, w.p.n_visits) * (2 * kv + 2 * h) * window_rows;
         m.s = .{
             .ids = try m.alloc(rows * 4),
             .pos = try m.alloc(rows * 4),
             .seg_of = try m.alloc(rows * 4),
-            .segs = try m.alloc(@sizeOf(attention.Seg)),
-            .tiles = try m.alloc(128 * @sizeOf(attention.Tile)),
+            .segs = try m.alloc(max_slots * @sizeOf(attention.Seg)),
+            .tiles = try m.alloc(max_slots * 2 * 128 * @sizeOf(attention.Tile)),
             .partial_a = try m.alloc(rows * h * 2),
             .partial_b = try m.alloc(rows * h * 2),
             .prelude = try m.alloc(rows * h * 2),
             .bank0 = try m.alloc(rows * h * 2),
             .bank1 = try m.alloc(rows * h * 2),
             .raw = try m.alloc(3 * rows * h * 4),
-            .zeta = try m.alloc(rows * loop_math.rank * 2),
+            .zeta = try m.alloc(3 * rows * loop_math.rank * 2),
             .messages = try m.alloc(4 * rows * h * 4),
             .normalized = try m.alloc(3 * rows * h * 2),
             .t = try m.alloc(rows * h * 4),
@@ -273,13 +411,23 @@ pub const Model = struct {
             .moe_out = try m.alloc(rows * h * 2),
             .moe_scratch = try m.alloc(try modelopt.scratchBytes(rows, c.topk, h, c.expert_inter)),
             .hidden = try m.alloc(rows * h * 2),
-            .logits = try m.alloc(window_rows * c.unpadded_vocab * 4),
-            .backup = try m.alloc(layout.bytes - layout.at(0).conv_offset),
-            .hist = try m.alloc(hist_values * 4),
+            .logits = try m.alloc(round_rows * c.unpadded_vocab * 4),
         };
         for (0..ops.max_blocks) |i| m.s.blocks[i] = try m.alloc(rows * h * 2);
         try m.addSlots(s, 1);
         return m;
+    }
+
+    pub fn prepareTaps(m: *Model) !void {
+        if (m.taps_buf == null) {
+            m.taps_buf = try cuda.DeviceBuffer.alloc(m.d, prompt_rows * dspark.taps.len * m.w.c.text.hidden * 2);
+        }
+        m.s.taps = m.taps_buf.?.ptr;
+    }
+
+    pub fn clearTaps(m: *Model) void {
+        m.s.taps = 0;
+        m.graphs.release(&m.taps_buf, "the target's tap buffer still had pending readers");
     }
 
     fn deinitBuffers(m: *Model) void {
@@ -288,8 +436,12 @@ pub const Model = struct {
     }
 
     pub fn deinit(m: *Model) void {
+        m.graphs.deinit(m.gpa);
+        m.clearDFlashTaps();
+        m.clearTaps();
         m.deinitBuffers();
-        for (m.slots[0..m.n_slots]) |*slot| for ([2]*cuda.DeviceBuffer{ &slot.sites, &slot.cache }) |b| b.free();
+        for (m.slots[0..m.n_slots]) |*slot| freeSlot(slot);
+        if (m.n_slots > 0) m.caches.free();
         m.* = undefined;
     }
 
@@ -299,11 +451,12 @@ pub const Model = struct {
 
     pub fn rewind(m: *const Model, k: *const Kernels, s: cuda.Stream, kept: usize) !void {
         if (kept > window_rows) return error.WindowTooWide;
-        if (m.recorded != m.slot) return error.RewindOfAnotherSlot;
-        try ops.rewind(&k.glue, s, m.slots[m.slot].sites.ptr, m.w.p.n_visits * 4, m.w.c.text.hidden, m.s.backup, m.s.hist, 0, 0, kept);
+        if (!m.recorded[m.slot]) return error.RewindOfAnotherSlot;
+        const slot = &m.slots[m.slot];
+        try ops.rewind(&k.glue, s, slot.sites.ptr, m.w.p.n_visits * 4, m.w.c.text.hidden, slot.backup.ptr, slot.hist.ptr, 0, 0, kept);
     }
 
-    fn arBlocks(m: *const Model, blocks: []const u64, partial: u64, query: u64, out: u64, nq: usize, partial_bf16: bool, rows: usize) loop_math.ArArgs {
+    pub fn arBlocks(m: *const Model, blocks: []const u64, partial: u64, query: u64, out: u64, nq: usize, partial_bf16: bool, rows: usize) loop_math.ArArgs {
         var a: loop_math.ArArgs = .{
             .partial = partial,
             .query = query,
@@ -319,7 +472,7 @@ pub const Model = struct {
         return a;
     }
 
-    fn mixArgs(m: *const Model, blocks: []const u64, partial: u64, query: u64, norms: [3]u64, out: u64, nq: usize, partial_bf16: bool, rows: usize) ops.MixArgs {
+    pub fn mixArgs(m: *const Model, blocks: []const u64, partial: u64, query: u64, norms: [3]u64, out: u64, nq: usize, partial_bf16: bool, rows: usize) ops.MixArgs {
         var a: ops.MixArgs = .{
             .partial = partial,
             .query = query,
@@ -336,181 +489,15 @@ pub const Model = struct {
         return a;
     }
 
-    /// One prompt chunk or one decode window. `record` retains every convolution input for exact prefix rollback.
+    /// One prompt chunk or one decode window of the current slot. `record` keeps every convolution input for rollback.
     pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, tokens: []const u32, p0: usize, head0: usize, heads: usize, record: bool) !void {
-        const c = m.w.c.text;
-        const rows = tokens.len;
-        const h: usize = c.hidden;
-        if (rows == 0 or rows > prompt_rows or p0 + rows > m.context or (!record and heads > window_rows) or head0 + heads > rows)
-            return error.BadLoopRows;
-        if (record and rows > window_rows) return error.WindowTooWide;
-        var ids: [prompt_rows]i32 = undefined;
-        var pos: [prompt_rows]i32 = undefined;
-        var seg_of: [prompt_rows]i32 = @splat(0);
-        for (tokens, 0..) |token, i| {
-            ids[i] = @intCast(token);
-            pos[i] = @intCast(p0 + i);
-        }
-        try m.upload(s, m.s.ids, std.mem.sliceAsBytes(ids[0..rows]));
-        try m.upload(s, m.s.pos, std.mem.sliceAsBytes(pos[0..rows]));
-        try m.upload(s, m.s.seg_of, std.mem.sliceAsBytes(seg_of[0..rows]));
-        const seg: attention.Seg = .{ .row0 = 0, .n = @intCast(rows), .p0 = @intCast(p0), .off = 0 };
-        try m.upload(s, m.s.segs, std.mem.asBytes(&seg));
-        m.recorded = if (record) m.slot else null;
-        if (record) try m.copy(s, m.s.backup, m.slotBase() + m.layout.at(0).conv_offset, m.layout.bytes - m.layout.at(0).conv_offset);
-
-        try ops.embed(&k.glue, s, m.s.ids, rows, m.w.embed, m.w.embed_norm, m.s.partial_a, h, c.eps);
-        var partial = m.s.partial_a;
-        var next = m.s.partial_b;
-        var n_blocks: usize = 0;
-        const lp = c.loop.?;
-
-        for (m.w.p.visits[0..m.w.p.n_visits]) |visit| {
-            const layer = m.w.p.at(visit.layer);
-            const lw = &m.w.layers[visit.layer];
-            if (visit.pass >= 2 and visit.layer == lp.core_start) {
-                try m.copy(s, partial, m.s.prelude, rows * h * 2);
-                n_blocks = 1; // block zero is the embedding; later passes never inherit completed blocks
-            }
-            const messages = visit.hasMessages();
-            if (messages) {
-                const core_j = visit.layer - lp.core_start;
-                try loop_math.messages(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps);
-            }
-            const nq: usize = if (layer.kind == .global) 3 else 1;
-            const query = m.w.attn_queries[visit.layer];
-            const blocks = m.s.blocks[0..n_blocks];
-            const raw_stride = rows * h * 4;
-            const norm_stride = rows * h * 2;
-            if (messages) {
-                if (nq == 3) {
-                    try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 3, true, rows));
-                } else {
-                    // A sliding layer stores one query; each gated role gets its own AR result from that query.
-                    for (0..3) |role| try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw + role * raw_stride, 1, true, rows));
-                }
-                for (0..3) |role| {
-                    const ctl = lw.controllers[role];
-                    try loop_math.gate(&k.loop, s, m.s.raw + role * raw_stride, m.s.messages + role * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw + role * raw_stride, rows, h, c.eps);
-                    const norms = [3]u64{ lw.attn.norms[role], lw.attn.norms[role], lw.attn.norms[role] };
-                    try ops.mix(&k.glue, s, m.mixArgs(&.{}, m.s.raw + role * raw_stride, 0, norms, m.s.normalized + role * norm_stride, 1, false, rows));
-                }
-            } else {
-                try ops.mix(&k.glue, s, m.mixArgs(blocks, partial, query, lw.attn.norms, m.s.normalized, nq, true, rows));
-            }
-            const u_q = m.s.normalized;
-            const u_k = if (layer.kind == .global or messages) m.s.normalized + norm_stride else u_q;
-            const u_v = if (layer.kind == .global or messages) m.s.normalized + 2 * norm_stride else u_q;
-            const q_width: usize = @as(usize, layer.heads.q) * layer.heads.dim;
-            const kv_width: usize = @as(usize, layer.heads.kv) * layer.heads.dim;
-            try loop_math.projectQkv(&k.loop, s, u_q, u_k, u_v, lw.attn.wq, lw.attn.wk, lw.attn.wv, m.s.q_raw, m.s.k_raw, m.s.v_raw, rows, h, q_width, kv_width);
-            try ops.rowdot(&k.glue, s, u_q, lw.attn.wr, m.s.rel_raw, rows, layer.heads.q * c.d_rel, h, true, false);
-            try ops.rowdot(&k.glue, s, u_q, lw.attn.gate, m.s.gate, rows, q_width, h, true, false);
-            try ops.rowdot(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, false);
-
-            const geometry = m.layerGeometry(visit.layer);
-            const cache = m.cacheOf(visit.cache_slot);
-            const dynamic = layer.kind == .global;
-            for (0..2) |kind| {
-                const input = if (kind == 0) u_k else u_v;
-                const dyn_out = if (kind == 0) m.s.k_dynamic else m.s.v_dynamic;
-                if (dynamic) {
-                    try ops.rowdot(&k.glue, s, input, if (kind == 0) lw.attn.k_dynamic else lw.attn.v_dynamic, dyn_out, rows, layer.heads.kv * config.conv_taps, h, false, false);
-                    try loop_math.roundBf16(&k.loop, s, dyn_out, dyn_out, rows * layer.heads.kv * config.conv_taps);
-                }
-                try ops.conv(&k.glue, s, .{
-                    .x = if (kind == 0) m.s.k_raw else m.s.v_raw,
-                    .state = m.convOf(visit.cache_slot, kind),
-                    .w = if (kind == 0) lw.attn.k_conv else lw.attn.v_conv,
-                    .dyn = if (dynamic) dyn_out else 0,
-                    .out = if (kind == 0) m.s.k_conv else m.s.v_conv,
-                    .hist = if (record) m.histOf(visit.cache_slot, kind) else 0,
-                    .x_bf16 = 1,
-                    .heads = @intCast(layer.heads.kv),
-                    .c = @intCast(kv_width),
-                    .rows = @intCast(rows),
-                    .mode = 0,
-                }, 1);
-            }
-            var tiles: [128]attention.Tile = undefined;
-            const n_tiles = try attention.tiles(&.{seg}, layer.heads.q / layer.heads.kv, &tiles);
-            try m.upload(s, m.s.tiles, std.mem.sliceAsBytes(tiles[0..n_tiles]));
-            const stride = attention.slotsFor(geometry, m.context);
-            const part_capacity = prompt_rows * layer.heads.q * stride;
-            const r: attention.Rows = .{
-                .rows = @intCast(rows),
-                .heads = layer.heads.q,
-                .kv_heads = layer.heads.kv,
-                .pos = m.s.pos,
-                .seg_of = m.s.seg_of,
-                .segs = m.s.segs,
-                .tiles = m.s.tiles,
-                .n_tiles = @intCast(n_tiles),
-                .last_pos = @intCast(p0 + rows - 1),
-            };
-            const prep: attention.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = @floatFromInt(c.log_floor), .alpha = c.log_alpha, .eps = c.eps };
-            try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw, m.s.k_conv, m.s.v_conv, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
-            try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
-            try attention.attend(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads);
-            try ops.rowdot(&k.glue, s, m.s.attn_heads, lw.attn.wo, m.s.attn_out, rows, h, q_width, true, false);
-
-            if (layer.boundary) {
-                try m.copy(s, m.s.blocks[n_blocks], partial, rows * h * 2);
-                n_blocks += 1;
-            }
-            try ops.conv(&k.glue, s, .{
-                .x = m.s.attn_out,
-                .state = m.convOf(visit.cache_slot, 2),
-                .w = lw.attn_conv,
-                .base = if (layer.boundary) 0 else partial,
-                .resid = m.s.t,
-                .hist = if (record) m.histOf(visit.cache_slot, 2) else 0,
-                .x_bf16 = 1,
-                .c = @intCast(h),
-                .rows = @intCast(rows),
-                .mode = 1,
-            }, 1);
-
-            const mlp_query = m.w.mlp_queries[visit.layer];
-            const mlp_blocks = m.s.blocks[0..n_blocks];
-            if (messages) {
-                try loop_math.ar(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows));
-                const ctl = lw.controllers[3];
-                try loop_math.gate(&k.loop, s, m.s.raw, m.s.messages + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);
-                try ops.mix(&k.glue, s, m.mixArgs(&.{}, m.s.raw, 0, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
-            } else {
-                try ops.mix(&k.glue, s, m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
-            }
-            try ops.rowdot(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, rows, c.experts, h, false, true);
-            try ops.topk(&k.glue, s, m.s.route_scores, lw.router_bias, m.s.route_pick, m.s.route_weights, rows, c.experts, c.topk, c.route_scale);
-            try modelopt.run(&k.moe, s, lw.experts, .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, h, m.s.route_pick, m.s.route_weights, rows, c.topk, m.s.moe_out, m.s.moe_scratch);
-            try ops.conv(&k.glue, s, .{
-                .x = m.s.moe_out,
-                .state = m.convOf(visit.cache_slot, 3),
-                .w = lw.mlp_conv,
-                .resid = m.s.t,
-                .out = next,
-                .hist = if (record) m.histOf(visit.cache_slot, 3) else 0,
-                .x_bf16 = 1,
-                .c = @intCast(h),
-                .rows = @intCast(rows),
-                .mode = 2,
-            }, 1);
-            std.mem.swap(u64, &partial, &next);
-
-            if (visit.layer + 1 == lp.core_start) try m.copy(s, m.s.prelude, partial, rows * h * 2);
-            if (visit.pass > 0 and visit.pass < lp.passes and visit.layer + 1 == lp.core_end) {
-                try m.copy(s, m.s.bank0, m.s.blocks[n_blocks - 1], rows * h * 2);
-                try m.copy(s, m.s.bank1, partial, rows * h * 2);
-            }
-        }
-
-        if (heads == 0) return;
-        try ops.mix(&k.glue, s, m.mixArgs(m.s.blocks[0..n_blocks], partial, m.w.output_query, .{ m.w.norm, m.w.norm, m.w.norm }, m.s.hidden, 1, true, rows));
-        try ops.rowdot(&k.glue, s, m.s.hidden + head0 * h * 2, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, false, false);
-        try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, heads * c.unpadded_vocab);
-        try ops.softcap(&k.glue, s, m.s.logits, heads * c.unpadded_vocab, c.logit_cap);
+        if (tokens.len == 0 or tokens.len > prompt_rows or (!record and heads > window_rows)) return error.BadLoopRows;
+        if (record and tokens.len > window_rows) return error.WindowTooWide;
+        return round.forward(m, k, s, &.{.{ .slot = m.slot, .p0 = p0, .tokens = tokens }}, head0, heads, record);
     }
+
+    pub const Chain = round.Chain;
+    pub const forwardChains = round.captured;
 
     pub const Saved = struct {
         at: u32,
@@ -520,68 +507,60 @@ pub const Model = struct {
         buf: cuda.DeviceBuffer,
     };
 
+    /// Every visit's caches as the shared kept-state walk sees them: head-major `[kv head][ring][dim]` (attention.cu).
+    pub fn keptVisits(m: *const Model, out: *[config.max_visits]kept_state.Visit) []const kept_state.Visit {
+        for (out[0..m.w.p.n_visits], m.w.p.visits[0..m.w.p.n_visits]) |*kv, visit| {
+            const layer = m.w.p.at(visit.layer);
+            const cache = m.cacheOf(visit.cache_slot);
+            const ring = m.layerGeometry(visit.layer).ring;
+            kv.* = .{ .k = cache.k, .v = cache.v, .heads = layer.heads.kv, .ring = ring, .row = @as(u64, layer.heads.dim) * 2, .global = layer.kind == .global };
+        }
+        return out[0..m.w.p.n_visits];
+    }
+
     /// Compact bytes for all valid K/V rows and every convolution state of all 48 visits.
     pub fn snapshotBytes(m: *const Model, at: usize) u64 {
-        var bytes = m.layout.bytes - m.layout.at(0).conv_offset;
-        for (0..m.w.p.n_visits) |v| {
-            const layer = m.w.p.at(m.w.p.visits[v].layer);
-            const global = layer.kind == .global;
-            const count = if (global) at else @min(at, m.w.c.text.window - 1);
-            const row = @as(u64, layer.heads.kv) * layer.heads.dim * 2;
-            bytes += 2 * count * row;
-        }
-        return bytes;
+        var visits: [config.max_visits]kept_state.Visit = undefined;
+        return m.layout.bytes - m.layout.at(0).conv_offset + kept_state.bytes(m.keptVisits(&visits), m.w.c.text.window, at);
     }
 
     fn copyState(m: *const Model, s: cuda.Stream, saved: *const Saved, out: bool) !void {
-        const at: usize = saved.at;
-        var off: usize = 0;
-        for (0..m.w.p.n_visits) |v| {
-            const visit = m.w.p.visits[v];
-            const layer = m.w.p.at(visit.layer);
-            const geometry = m.layerGeometry(visit.layer);
-            const rb = @as(usize, layer.heads.dim) * 2; // the caches are head-major: [kv head][ring][dim]
-            const global = layer.kind == .global;
-            const count = if (global) at else @min(at, m.w.c.text.window - 1);
-            const first = at - count;
-            const cache = m.cacheOf(visit.cache_slot);
-            for ([2]u64{ cache.k, cache.v }) |k_or_v| for (0..layer.heads.kv) |head| {
-                const base = k_or_v + head * geometry.ring * rb;
-                var pos = first;
-                while (pos < at) {
-                    const row = pos % geometry.ring;
-                    const n = @min(at - pos, geometry.ring - row);
-                    const dev = base + row * rb;
-                    const src = if (out) dev else saved.buf.ptr + off;
-                    const dst = if (out) saved.buf.ptr + off else dev;
-                    try m.copy(s, dst, src, n * rb);
-                    off += n * rb;
-                    pos += n;
-                }
-            };
+        var visits: [config.max_visits]kept_state.Visit = undefined;
+        var walk = kept_state.Walk.init(m.keptVisits(&visits), m.w.c.text.window, saved.at);
+        while (walk.next()) |p| {
+            const kept = saved.buf.ptr + p.offset;
+            try m.copy(s, if (out) kept else p.cache, if (out) p.cache else kept, p.len);
         }
         const conv = m.slotBase() + m.layout.at(0).conv_offset;
         const bytes = m.layout.bytes - m.layout.at(0).conv_offset;
-        try m.copy(s, if (out) saved.buf.ptr + off else conv, if (out) conv else saved.buf.ptr + off, bytes);
+        const off = saved.buf.ptr + walk.offset;
+        try m.copy(s, if (out) off else conv, if (out) conv else off, bytes);
+    }
+
+    pub fn blank(m: *const Model, at: u32) !*Saved {
+        if (at == 0 or at > m.context) return error.NotAtMark;
+        const saved = try m.gpa.create(Saved);
+        errdefer m.gpa.destroy(saved);
+        const lp = m.w.c.text.loop.?;
+        saved.* = .{ .at = at, .visits = m.w.p.n_visits, .passes = lp.passes, .hidden = m.w.c.text.hidden, .buf = try cuda.DeviceBuffer.alloc(m.d, @intCast(@max(snapshotBytes(m, at), 256))) };
+        errdefer saved.buf.free();
+        return saved;
     }
 
     pub fn save(m: *const Model, s: cuda.Stream, at: u32) !*Saved {
-        if (at == 0 or at > m.context) return error.NotAtMark;
-        const gpa = m.gpa;
-        const saved = try gpa.create(Saved);
-        errdefer gpa.destroy(saved);
-        const lp = m.w.c.text.loop.?;
-        saved.* = .{ .at = at, .visits = m.w.p.n_visits, .passes = lp.passes, .hidden = m.w.c.text.hidden, .buf = try cuda.DeviceBuffer.alloc(m.d, @intCast(@max(snapshotBytes(m, at), 256))) };
+        const saved = try m.blank(at);
+        errdefer m.gpa.destroy(saved);
         errdefer saved.buf.free();
         try m.copyState(s, saved, true);
         return saved;
     }
-
     pub fn restore(m: *const Model, s: cuda.Stream, saved: *const Saved) !void {
         const lp = m.w.c.text.loop.?;
         if (saved.visits != m.w.p.n_visits or saved.passes != lp.passes or saved.hidden != m.w.c.text.hidden)
             return error.StateOfAnotherModel;
         if (saved.at == 0 or saved.at > m.context or saved.buf.len < snapshotBytes(m, saved.at)) return error.BadLoopSnapshot;
+        var visits: [config.max_visits]kept_state.Visit = undefined;
+        if (!kept_state.fits(m.keptVisits(&visits), m.w.c.text.window, saved.at)) return error.BadLoopSnapshot;
         try m.copyState(s, saved, false);
     }
 
@@ -591,3 +570,23 @@ pub const Model = struct {
         m.gpa.destroy(saved);
     }
 };
+
+test "DFlash2 target feature views preserve stream rows and reject stale ranges" {
+    var w: weights_.Weights = undefined;
+    w.c.text.hidden = 2304;
+    var m: Model = .{ .gpa = std.testing.allocator, .d = undefined, .w = &w, .context = 64, .layout = undefined, .taps = 0x1000 };
+    m.feature_count = 2;
+    m.feature_parts[0] = .{ .slot = 1, .p0 = 8, .row0 = 3, .n = 5 };
+    m.feature_parts[1] = .{ .slot = 2, .p0 = 20, .row0 = 8, .n = 2 };
+    const row_bytes = 4 * 2304 * 2;
+    const view = try m.tapFeatures(1, 10, 3);
+    try std.testing.expectEqual(@as(u64, 0x1000), view.buffer);
+    try std.testing.expectEqual(5 * row_bytes, view.offset);
+    try std.testing.expectEqual(row_bytes, view.row_bytes);
+    const other = try m.tapFeatures(2, 21, 1);
+    try std.testing.expectEqual(9 * row_bytes, other.offset);
+    try std.testing.expectError(error.DraftFeatureRows, m.tapFeatures(1, 7, 1));
+    try std.testing.expectError(error.DraftFeatureRows, m.tapFeatures(1, 12, 2));
+    try std.testing.expectError(error.DraftFeatureStream, m.tapFeatures(3, 8, 1));
+    try std.testing.expectError(error.DraftFeaturesUnsupported, m.tapFeatures(1, 8, 0));
+}

@@ -8,6 +8,7 @@ pub const layout = @import("cuda_snapshot_layout.zig");
 pub const Setup = struct { ptr: *anyopaque, run: *const fn (*anyopaque, u64) anyerror!void };
 
 pub fn prepare(e: anytype, budget: u64) !void {
+    if (e.local.len > 0 and budget > 0) return error.SharesKeepNoStates; // a state copy holds one share's caches
     if (e.snap_pages != null or e.snaps.count() != 0) return error.SnapshotCacheMade;
     const count = std.math.cast(u32, budget / pages.page) orelse return error.SnapshotBudget;
     try e.snaps.ensureTotalCapacity(e.gpa, count);
@@ -72,7 +73,7 @@ pub fn blankAs(e: anytype, id: u64, at: usize) !void {
     errdefer pool.give(&lease);
     const cur = try e.gpa.alloc(u1, e.cur.st.cur.len);
     @memset(cur, 0);
-    e.snaps.putAssumeCapacityNoClobber(id, .{ .lease = lease, .len = 0, .pos = at, .mtp_len = 0, .cur = cur, .bases = .{ 0, 0 } });
+    e.snaps.putAssumeCapacityNoClobber(id, .{ .lease = lease, .len = 0, .pos = at, .mtp_len = 0, .cur = cur, .bases = .{ 0, 0 }, .shared = heldPages(e, at) });
 }
 
 /// Whether an index ring of `rows` rows based at `base` holds every row up to `len`, as the image's ring bytes do.

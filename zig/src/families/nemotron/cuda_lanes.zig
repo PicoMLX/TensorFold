@@ -31,10 +31,7 @@ const ring = 1024;
 const Lane = struct { seq: *state.Seq, own: bool = false, paged: bool = false, pending_rows: ?usize = null, first: ?LogRow = null, stats: seq_graphs.Stats = .{}, keep: usize = 0, taps: Taps = .{} };
 /// A recorded stream's rows: its prompt's on the host until its first verify, then where its last verify started.
 const Taps = struct { prompt: std.ArrayList(u8) = .empty, from: usize = 0, verified: ?u64 = null };
-/// The one tap Nemotron gives: past its last layer, the final norm's rows its head and MTP head read.
-pub fn finalTap(c: config.Config) u32 {
-    return @intCast(c.layers);
-}
+
 pub const Cuda = struct {
     gpa: std.mem.Allocator,
     e: *Engine,
@@ -61,6 +58,9 @@ pub const Cuda = struct {
     bits: ?cuda.HostBuffer = null, // structured output's row bits, device-mapped (rowSlots rows), made at first use
     bits_dev: u64 = 0,
     tapped: ?cuda.HostBuffer = null, // a recorder's rows on their way to the host (state.pass_rows of them)
+    usage_enabled: bool = false,
+    usage_reads: std.AutoHashMapUnmanaged(*const lanes.Stream, @import("cuda_usage.zig").Read) = .empty,
+    test_step: if (@import("builtin").is_test) ?@import("cuda_usage.zig").StepHook else void = if (@import("builtin").is_test) null else {},
     copy_drafts: bool = false, // the global draft switch also controls lane-core copy proposals
     pub fn init(gpa: std.mem.Allocator, e: *Engine, head: ?*Head) !Cuda {
         const slots = rowSlots(e.c);
@@ -79,6 +79,7 @@ pub const Cuda = struct {
         } else if (!l.own) self.e.freeSeq(l.seq);
         self.lanes.deinit(self.gpa);
         self.fills.deinit(self.gpa); // passes left between their chunks
+        @import("cuda_usage.zig").deinit(self);
         self.pinned.free();
         self.rows_out.free();
         if (self.bits) |*b| b.free();
@@ -90,8 +91,8 @@ pub const Cuda = struct {
         return .{
             .ptr = self,
             .vtable = &.{
-                .prefill = prefillFn,
-                .prefill_step = fill.step,
+                .prefill = @import("cuda_usage.zig").prefill,
+                .prefill_step = @import("cuda_usage.zig").prefillStep,
                 .cancel_prefill = fill.keepCancelled,
                 .first = firstFn,
                 .queue = queueFn,
@@ -123,7 +124,6 @@ pub const Cuda = struct {
         @memcpy(self.bits.?.slice(u32)[slot * words ..][0..masks.len], masks);
         return .{ .bits = self.bits_dev + slot * words * 4, .words = words };
     }
-
     /// The first token drawn again among `mask`'s allowed tokens (prefill drew it unmasked); a fresh handle to it.
     fn firstMaskedFn(ptr: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
         const self = of(ptr);
@@ -323,14 +323,14 @@ pub const Cuda = struct {
     /// Recording asks for the final norm's rows alone; their staging buffer is made here.
     fn prepareFeaturesFn(ptr: *anyopaque, taps: []const u32) anyerror!void {
         const self = of(ptr);
-        if (taps.len != 1 or taps[0] != finalTap(self.e.c)) return error.UnsupportedTaps;
+        if (taps.len != 1 or taps[0] != engine.finalTap(self.e.c)) return error.UnsupportedTaps;
         if (self.tapped == null) self.tapped = try cuda.HostBuffer.alloc(self.e.ctx.d, state.pass_rows * self.e.c.hidden * 2);
     }
 
     /// The prompt's rows from the host until the first verify; then the last verify's, read from its sequence.
     fn featuresFn(ptr: *anyopaque, s: *lanes.Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
         const self = of(ptr);
-        if (self.tapped == null or taps.len != 1 or taps[0] != finalTap(self.e.c)) return error.UnsupportedTaps;
+        if (self.tapped == null or taps.len != 1 or taps[0] != engine.finalTap(self.e.c)) return error.UnsupportedTaps;
         const l = self.lanes.getPtr(s) orelse return error.UnknownStream;
         const d = self.e.c.hidden * 2;
         const t = &l.taps;
@@ -501,6 +501,7 @@ pub const Cuda = struct {
     /// The stream's pass and lane gone once its GPU work has landed; again, nothing.
     pub fn release(self: *Cuda, s: *const lanes.Stream) void {
         fill.forget(self, s); // a pass released between its chunks
+        @import("cuda_usage.zig").release(self, s);
         const kv = self.lanes.fetchRemove(s) orelse return;
         self.e.stream.synchronize() catch {};
         self.drop(kv.value);

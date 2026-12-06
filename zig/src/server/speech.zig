@@ -14,6 +14,7 @@ const speech_sampling = @import("speech_sampling.zig");
 const speech_redraw = @import("speech_redraw.zig");
 const speech_register = @import("speech_register_log.zig");
 const audio_out = @import("audio_out.zig");
+const tempo = @import("speech_tempo.zig");
 const drama_cfg = @import("drama_cfg.zig");
 const ids = @import("ids.zig");
 const log = @import("log.zig");
@@ -33,13 +34,18 @@ pub const max_input_chars = 4096;
 /// The request fields served: the OpenAI ones (``speaker`` is ``voice``'s alias); ``stream*`` are checked apart.
 const served_fields = [_][]const u8{ "model", "input", "voice", "speaker", "response_format" };
 
+/// A voice as codes the caller encoded: frames of ten codec codes, a ZONOS3 reference prefix in place of `voice`.
+const zonos_codes = "speaker_reference_codes";
+/// A voice as a clip: a WAV file in base64, which a ZONOS3 engine encodes; other models refuse it.
+const zonos_clip = "ref_audio";
+
 /// The rest of the speech protocol's fields: synthesis modifiers and references this route does not honor.
-const modifier_fields = [_][]const u8{ "speed", "task_type", "language", "instructions", "ref_audio", "ref_text", "references", "x_vector_only_mode", "stream_codec_output", "suppress_bootstrap_silence", "token_count", "duration_tokens", "initial_codec_chunk_frames", "max_new_tokens", "repetition_penalty", "stage_params" };
+const modifier_fields = [_][]const u8{ "task_type", "language", "instructions", "ref_audio", "ref_text", "references", "x_vector_only_mode", "stream_codec_output", "suppress_bootstrap_silence", "token_count", "duration_tokens", "initial_codec_chunk_frames", "max_new_tokens", "repetition_penalty", "stage_params" };
 
 pub const Format = audio_out.Format;
 
 /// `rate` and `channels` are the reply's: the model's own rate and mono unless the request asked otherwise.
-pub const Plan = struct { input: []const u8, prompt: []const u32, frames: ?[]const [11]i32 = null, refs: []const @import("drama_prompt").Reference = &.{}, reference_rows: u32 = 0, sampling: speech_sampling.Options, format: Format, stream: bool, rate: u32 = 0, channels: u8 = 1, budget_s: ?f64 = null };
+pub const Plan = struct { input: []const u8, prompt: []const u32, frames: ?[]const [11]i32 = null, speaker: []const f32 = &.{}, reference_audio: []const f32 = &.{}, refs: []const @import("drama_prompt").Reference = &.{}, reference_rows: u32 = 0, sampling: speech_sampling.Options, format: Format, stream: bool, rate: u32 = 0, channels: u8 = 1, speed: f64 = 1, budget_s: ?f64 = null };
 
 /// One whole take: its audio, why it ended, and whether it ended in a mid-utterance silence.
 const Take = struct { pcm: []f32, reason: api.Reason, silence_mid: bool = false, trip: bool = false, jump: ?f64 = null };
@@ -74,11 +80,13 @@ fn listed(names: []const []const u8, key: []const u8) bool {
     return false;
 }
 
+const Takes = struct { inline_voices: bool = false, zonos: bool = false };
+
 /// Refuses what this route would drop: unknown fields, set modifiers, non-strings, a bad ``stream``/``stream_format``.
-fn checkFields(cx: *Cx, body: Value, inline_voices: bool) errors.Refused!void {
+fn checkFields(cx: *Cx, body: Value, takes: Takes) errors.Refused!void {
     for (body.object.keys(), body.object.values()) |key, value| {
         if (listed(&served_fields, key)) {
-            if (value == .object and inline_voices and std.mem.eql(u8, key, "voice")) continue; // an attested voice object
+            if (value == .object and takes.inline_voices and std.mem.eql(u8, key, "voice")) continue; // an attested voice object
             if (value != .string) return cx.fail(.request, "{s} must be a string", .{key});
         } else if (std.mem.eql(u8, key, "stream")) {
             if (value != .bool and value != .null) return cx.refuse("stream must be a boolean");
@@ -88,7 +96,9 @@ fn checkFields(cx: *Cx, body: Value, inline_voices: bool) errors.Refused!void {
             return cx.refuse("stream_format must be one of: audio, sse");
         } else if (std.mem.eql(u8, key, "sample_rate") or std.mem.eql(u8, key, "channels")) {
             continue; // checked with the format and stream in prepare
-        } else if (speech_sampling.isField(key)) {
+        } else if (std.mem.eql(u8, key, "speed")) {
+            continue; // checked with the flag and stream in prepare
+        } else if (speech_sampling.isField(key) or (takes.zonos and (std.mem.eql(u8, key, zonos_codes) or std.mem.eql(u8, key, zonos_clip)))) {
             continue; // validated together before building the prompt
         } else if (listed(&modifier_fields, key)) {
             if (value != .null) return cx.fail(.request, "{s} is not supported by this model", .{key});
@@ -133,8 +143,9 @@ const rate_list = list: {
 /// Every check that can refuse the request, then its prompt ids, before anything reaches the engine.
 fn prepare(srv: *Server, cx: *Cx, sp: api.SpeechInfo, raw: Value) errors.Refused!Plan {
     if (raw != .object) return cx.refuse("speech request body must be a JSON object");
-    try checkFields(cx, raw, srv.config.voice.inline_voices);
-    const sampling = try speech_sampling.parse(cx, raw);
+    try checkFields(cx, raw, .{ .inline_voices = srv.config.voice.inline_voices, .zonos = srv.zonos != null });
+    const zonos = @import("zonos_speech.zig");
+    const sampling = if (srv.zonos != null) try speech_sampling.parseFrom(cx, raw, .{ .temperature = zonos.temperature, .top_p = zonos.top_p, .top_k = zonos.top_k }, zonos.max_top_k) else try speech_sampling.parse(cx, raw);
     const model = raw.strField("model") orelse return cx.fail(.request, "model is required: send {s}", .{srv.config.served_name});
     if (!listed(srv.config.model_ids, model))
         return cx.fail(.request, "model {s} is not served here: send {s}", .{ try pyrepr.repr(cx.a, .{ .string = model }), srv.config.served_name });
@@ -146,11 +157,20 @@ fn prepare(srv: *Server, cx: *Cx, sp: api.SpeechInfo, raw: Value) errors.Refused
     const format = try responseFormat(cx, raw.strField("response_format") orelse "wav");
     const stream = if (raw.get("stream")) |s| s == .bool and s.bool else false;
     if (stream and format != .pcm) return cx.refuse("stream=true requires response_format='pcm'");
+    const speed = try speedOf(srv, cx, raw.get("speed") orelse .null, stream);
+    const voice = raw.strField("voice") orelse raw.strField("speaker") orelse "default";
+    const codes = raw.field(zonos_codes);
+    const clip = raw.field(zonos_clip);
+    if (srv.zonos) |state| {
+        const made = try zonos.plan(state, cx, srv.text, sp, input, voice, codes, clip);
+        const rate, const channels = try output(cx, raw, sp, stream);
+        return .{ .input = input, .prompt = made.prompt, .frames = made.frames, .reference_audio = made.reference_audio, .sampling = sampling, .format = format, .stream = stream, .rate = rate, .channels = channels, .speed = speed };
+    }
     const refs = try voiceRefs(srv, cx, raw);
     const rate, const channels = try output(cx, raw, sp, stream);
-    if (try @import("drama_voice.zig").requestPrompt(cx, srv.text, sp, input, refs)) |made| return .{ .input = input, .prompt = made.prompt, .frames = made.frames, .refs = refs, .reference_rows = made.reference_rows, .sampling = sampling, .format = format, .stream = stream, .rate = rate, .channels = channels };
+    if (try @import("drama_voice.zig").requestPrompt(cx, srv.text, sp, input, refs)) |made| return .{ .input = input, .prompt = made.prompt, .frames = made.frames, .refs = refs, .reference_rows = made.reference_rows, .sampling = sampling, .format = format, .stream = stream, .rate = rate, .channels = channels, .speed = speed };
     const prompt = try promptOf(srv, cx, sp, input);
-    return .{ .input = input, .prompt = prompt, .sampling = sampling, .format = format, .stream = stream, .rate = rate, .channels = channels };
+    return .{ .input = input, .prompt = prompt, .sampling = sampling, .format = format, .stream = stream, .rate = rate, .channels = channels, .speed = speed };
 }
 
 /// The request's references: an attested inline voice under --request-voices, else the named catalog voice's, copied.
@@ -171,6 +191,17 @@ fn voiceRefs(srv: *Server, cx: *Cx, raw: Value) errors.Refused![]const @import("
             return cx.fail(.request, drama_prompt.error_prefix ++ " unknown voice {s}; see /v1/voices", .{name});
         return cx.fail(.request, drama_prompt.error_prefix ++ " unknown voice {s}; only the default voice is supported", .{name});
     };
+}
+
+/// ``speed``: absent, null or 1 leaves the take as synthesized; 0.25 to 4 needs --speech-speed and a whole reply.
+fn speedOf(srv: *Server, cx: *Cx, value: Value, stream: bool) errors.Refused!f64 {
+    if (value == .null) return 1;
+    const speed = if (value == .int or value == .float) value.float64() orelse 0 else 0;
+    if (!(speed >= tempo.min_speed and speed <= tempo.max_speed)) return cx.refuse("speed must be a number from 0.25 to 4");
+    if (speed == 1) return 1;
+    if (!srv.config.speech.speed) return cx.refuse("speed other than 1 needs the server's --speech-speed flag");
+    if (stream) return cx.refuse("stream=true requires speed 1");
+    return speed;
 }
 
 /// The prompt ids of a valid UTF-8 input, refused when it cannot be spoken or is too long.
@@ -245,6 +276,8 @@ fn synthesize(srv: *Server, c: *Conn, cx: *Cx, id: []const u8, sp: api.SpeechInf
         .reference_rows = plan.reference_rows,
         .unconditioned = guided.rows,
         .cfg_gamma = guided.gamma,
+        .speaker = plan.speaker,
+        .reference_audio = plan.reference_audio,
     };
     var box: Mailbox = .{ .io = srv.io, .gpa = srv.gpa };
     defer box.deinit();
@@ -319,7 +352,7 @@ fn redraw(srv: *Server, c: *Conn, cx: *Cx, id: []const u8, sp: api.SpeechInfo, p
             take.jump = speech_register.jump(cx.a, id, take.pcm, sp.sample_rate, policy.register);
             if ((take.jump orelse 0) == 0) break;
             metadata.register_tripped = true;
-            log.line("speech {s} register jump={d:.2}st", .{ id, take.jump.? });
+            log.line("speech {f} register jump={d:.2}st", .{ log.Safe{ .text = id }, take.jump.? });
             if (metadata.register_redrawn) break;
             held = take;
         }
@@ -345,7 +378,7 @@ fn redraw(srv: *Server, c: *Conn, cx: *Cx, id: []const u8, sp: api.SpeechInfo, p
         }
         if (streaming.why(&box, result.samples, next.pcm.len)) |message| return unused(id, k, fallback, message);
         take = .{ .pcm = next.pcm[0..result.samples], .reason = box.reason, .silence_mid = result.silence_mid };
-        log.line("speech {s} redraw {d} finish={s}", .{ id, k, @tagName(take.reason) });
+        log.line("speech {f} redraw {d} finish={s}", .{ log.Safe{ .text = id }, k, @tagName(take.reason) });
     }
     const sent = keep(take, held, srv.config.silence_guard);
     if (held != null and sent.pcm.ptr == held.?.pcm.ptr)
@@ -375,29 +408,31 @@ fn submitRedraw(srv: *Server, c: *Conn, id: api.Id, request: *const api.SpeechRe
 
 /// Logs why redraw `k` gave no take; `take` stays the reply.
 fn unused(id: []const u8, k: usize, take: Take, why_not: []const u8) Take {
-    log.line("speech {s} redraw {d} not used: {s}", .{ id, k, why_not });
+    log.line("speech {f} redraw {d} not used: {s}", .{ log.Safe{ .text = id }, k, why_not });
     return take;
 }
 
 /// Sends a whole take under its finish reason: WAV or PCM at the model's rate in place, any other output encoded.
 fn reply(srv: *Server, c: *Conn, cx: *Cx, id: []const u8, sp: api.SpeechInfo, plan: Plan, received: i96, take: Take, metadata: Metadata) void {
+    const pcm = if (plan.speed == 1) take.pcm else tempo.stretch(srv.gpa, take.pcm, sp.sample_rate, plan.speed) catch |e| return fail(c, cx, id, metadata, .server, if (e == error.OutOfMemory) "out of memory" else "the synthesized audio has non-finite samples");
+    defer if (plan.speed != 1) srv.gpa.free(pcm);
     const in_place = (plan.format == .wav or plan.format == .pcm) and plan.rate == sp.sample_rate and plan.channels == 1;
     var encoded: []u8 = &.{};
     defer srv.gpa.free(encoded);
-    if (!in_place) encoded = audio_out.encode(srv.gpa, take.pcm, sp.sample_rate, plan.rate, plan.channels, plan.format) catch |e|
+    if (!in_place) encoded = audio_out.encode(srv.gpa, pcm, sp.sample_rate, plan.rate, plan.channels, plan.format) catch |e|
         return fail(c, cx, id, metadata, .server, switch (e) {
             error.NonFinite => "the synthesized audio has non-finite samples",
             error.TooLarge => "the synthesized audio is too long for one reply",
             error.OutOfMemory => "out of memory",
         });
-    const data = if (!in_place) encoded else quantizeInPlace(take.pcm) catch return fail(c, cx, id, metadata, .server, "the synthesized audio has non-finite samples");
+    const data = if (!in_place) encoded else quantizeInPlace(pcm) catch return fail(c, cx, id, metadata, .server, "the synthesized audio has non-finite samples");
     if (data.len > std.math.maxInt(u32) - 36) return fail(c, cx, id, metadata, .server, "the synthesized audio is too long for one reply");
     const header = if (in_place and plan.format == .wav) wavHeader(sp.sample_rate, @intCast(data.len)) else null;
     sendAudio(c, plan.format, header, data, take.reason, if (srv.config.silence_mid) @intFromBool(take.silence_mid) else null, metadata) catch {
         c.close = true; // a head already started or a client gone: nothing more can be sent on this connection
         return;
     };
-    log.line("speech {s} prompt={d} samples={d} format={s} finish={s} seconds={d:.2}", .{ id, plan.prompt.len, take.pcm.len, @tagName(plan.format), @tagName(take.reason), clock.seconds(clock.nowNs(srv.io) - received) });
+    log.line("speech {f} prompt={d} samples={d} format={s} finish={s} seconds={d:.2}", .{ log.Safe{ .text = id }, plan.prompt.len, pcm.len, @tagName(plan.format), @tagName(take.reason), clock.seconds(clock.nowNs(srv.io) - received) });
 }
 
 fn refuse(c: *Conn, cx: *Cx, id: []const u8, metadata: Metadata, e: errors.Refused) void {
@@ -416,8 +451,7 @@ pub fn fail(c: *Conn, cx: *Cx, id: []const u8, metadata: Metadata, kind: errors.
 
 /// OpenAI's error object, logged first: the access line shows only the status.
 fn send(c: *Conn, cx: *Cx, id: []const u8, metadata: Metadata) void {
-    var buf: [1400]u8 = undefined;
-    log.line("{s}", .{log.refused(&buf, id, cx.message)});
+    log.refusedLine(id, cx.message);
     const body = openai.errorBody(cx.a, cx, null) catch return;
     const text = json.stringify(cx.a, openai.wrapError(cx.a, body) catch return, .{}) catch return;
     c.startResponse(cx.status(), null) catch return;
@@ -446,6 +480,7 @@ fn sendAudio(c: *Conn, format: Format, header: ?[wav_header_len]u8, data: []cons
     try metadata.addWhole(c);
     if (c.close) try c.addHeader("Connection", "close");
     defer c.out.clearRetainingCapacity();
+    @import("confidential_output.zig").flushAccess(c); // this head skips `finish`, which would write it
     if (!std.mem.eql(u8, c.version, "HTTP/0.9")) try c.out.appendSlice(c.gpa, "\r\n");
     if (header) |h| try c.out.appendSlice(c.gpa, &h);
     try c.writeAll(c.out.items);
@@ -472,6 +507,20 @@ pub fn quantizeInPlace(pcm: []f32) error{NonFinite}![]u8 {
     return bytes[0 .. 2 * pcm.len];
 }
 
+test "fields: a ZONOS3 server takes a clip and reference codes, any other refuses both as before" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = (try json.parse(a, "{\"model\": \"m\", \"input\": \"hi\", \"ref_audio\": \"UklGRg==\", \"speaker_reference_codes\": [[1]]}")).ok;
+    var cx: Cx = .{ .a = a };
+    try checkFields(&cx, body, .{ .zonos = true });
+    try std.testing.expectError(error.Refused, checkFields(&cx, body, .{}));
+    try std.testing.expectEqualStrings("ref_audio is not supported by this model", cx.message);
+    const codes = (try json.parse(a, "{\"model\": \"m\", \"input\": \"hi\", \"speaker_reference_codes\": [[1]]}")).ok;
+    try std.testing.expectError(error.Refused, checkFields(&cx, codes, .{}));
+    try std.testing.expectEqualStrings("unknown speech request field: speaker_reference_codes", cx.message);
+}
+
 test "fields: unknown ones are refused even when null, modifiers when set" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -479,7 +528,7 @@ test "fields: unknown ones are refused even when null, modifiers when set" {
     const cases = [_][2][]const u8{
         .{ "{\"model\": \"m\", \"input\": \"hi\", \"voice\": \"default\", \"response_format\": \"wav\", \"speed\": null, \"references\": null}", "" },
         .{ "{\"model\": \"m\", \"input\": \"hi\", \"stream_audio\": null}", "unknown speech request field: stream_audio" },
-        .{ "{\"model\": \"m\", \"input\": \"hi\", \"speed\": 1.0}", "speed is not supported by this model" },
+        .{ "{\"model\": \"m\", \"input\": \"hi\", \"speed\": 1.0}", "" },
         .{ "{\"model\": \"m\", \"input\": \"hi\", \"stream\": false, \"stream_format\": \"audio\"}", "" },
         .{ "{\"model\": \"m\", \"input\": \"hi\", \"stream\": null, \"stream_format\": null}", "" },
         .{ "{\"model\": \"m\", \"input\": \"hi\", \"stream\": \"yes\"}", "stream must be a boolean" },
@@ -494,9 +543,9 @@ test "fields: unknown ones are refused even when null, modifiers when set" {
         var cx: Cx = .{ .a = a };
         const body = (try json.parse(a, case[0])).ok;
         if (case[1].len == 0) {
-            try checkFields(&cx, body, false);
+            try checkFields(&cx, body, .{});
         } else {
-            try std.testing.expectError(error.Refused, checkFields(&cx, body, false));
+            try std.testing.expectError(error.Refused, checkFields(&cx, body, .{}));
             try std.testing.expectEqualStrings(case[1], cx.message);
         }
     }

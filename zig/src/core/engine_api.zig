@@ -3,8 +3,11 @@ const std = @import("std");
 const lanes = @import("lanes");
 const Allocator = std.mem.Allocator;
 pub const profile = @import("profile");
+/// Memory-paced reads share the prompt cache's module owner.
+pub const paced_read = @import("paced_read.zig");
 pub const tfvideo = @import("tfvideo.zig");
 pub const DraftSources = @import("draft_sources.zig").Sources;
+pub const glp = @import("glp.zig");
 /// The server's name for one request, unique while the process lives.
 pub const Id = u64;
 /// One request's sampling (Python's exact_sampling.Sampling); a request without one decodes greedily.
@@ -20,6 +23,7 @@ pub const execution_witness = @import("engine_witness.zig");
 
 /// One image of a request (``Request.images``): the tower's input and the placeholder rows its output replaces.
 pub const Image = lanes.stream.Image;
+pub const Audio = lanes.stream.Audio;
 
 /// A prompt's reproducible seed (``seed_for``), for requests that name none.
 pub const seedFor = lanes.sampling.seedFor;
@@ -31,6 +35,7 @@ pub const CallGate = @import("engine_request_controls.zig").CallGate;
 pub const Structure = @import("engine_request_controls.zig").Structure;
 
 pub const grammar = lanes.grammar;
+pub const pocket_usage = lanes.pocket_usage;
 pub const Request = @import("engine_request.zig").Request;
 pub const Stop = @import("engine_request.zig").Stop;
 
@@ -43,6 +48,8 @@ pub const VideoSource = vision_types.VideoSource;
 pub const FrameSink = vision_types.FrameSink;
 pub const PreparedVideo = vision_types.PreparedVideo;
 pub const VideoOffer = vision_types.VideoOffer;
+pub const PreparedAudio = vision_types.PreparedAudio;
+pub const AudioOffer = vision_types.AudioOffer;
 pub const VisionOpen = vision_types.VisionOpen;
 pub const ImageShare = vision_types.ImageShare;
 pub const Size = vision_types.Size;
@@ -61,16 +68,29 @@ pub const ImageResult = @import("image_api.zig").ImageResult;
 pub const ImageInfo = @import("image_api.zig").ImageInfo;
 pub const ImagePreview = @import("image_api.zig").ImagePreview;
 pub const ImageObserver = @import("image_api.zig").ImageObserver;
+pub const LoraPick = @import("image_api.zig").LoraPick;
 pub const ImageSubmitError = error{ Closed, Busy, InvalidRequest, Unsupported };
+
+pub const VideoRequest = @import("video_api.zig").VideoRequest;
+pub const VideoResult = @import("video_api.zig").VideoResult;
+pub const VideoInfo = @import("video_api.zig").VideoInfo;
+pub const VideoProgress = @import("video_api.zig").VideoProgress;
+pub const VideoObserver = @import("video_api.zig").VideoObserver;
+pub const VideoError = @import("video_api.zig").VideoError;
+pub const VideoSubmitError = error{ Closed, Busy, InvalidRequest, Unsupported };
 
 pub const Reason = enum { stop, length, cancelled, failed, silence };
 pub const speech_guard = @import("speech_guard.zig");
 
 pub const Stats = @import("engine_stats.zig").Stats;
+/// ``done`` of a prompt's ``total`` rows are in the cache, ``cached`` of them restored from a kept prefix.
+pub const Progress = struct { done: u32, total: u32, cached: u32 };
 
 pub const Event = union(enum) {
     /// The prompt is in the cache: ``cached`` of its tokens came from a kept prefix.
     prefilled: u32,
+    /// A ``return_progress`` prompt's rows so far, each higher; the last, ``done == total``, precedes ``prefilled``.
+    progress: Progress,
     /// The next ``tokens`` event's logprob rows, one a token (``logprobs`` requests); valid only during the call.
     logprobs: []const LogprobRow,
     /// The prompt's rows, one a prompt token after the first, right after ``prefilled`` (``prompt_logprobs`` requests).
@@ -83,10 +103,7 @@ pub const Event = union(enum) {
 };
 
 /// Where a request's events go. Called on the engine's thread: it must return at once and not re-enter the engine.
-pub const Sink = struct {
-    ctx: *anyopaque,
-    event: *const fn (ctx: *anyopaque, id: Id, event: *const Event) void,
-};
+pub const Sink = struct { ctx: *anyopaque, event: *const fn (ctx: *anyopaque, id: Id, event: *const Event) void };
 
 pub const Benchmark = @import("benchmark_info.zig").Snapshot;
 /// A reranker's label tokens: a prompt's relevance score is sigmoid(yes - no) of their last-row logits.
@@ -105,8 +122,11 @@ pub const CudaPoolSizing = struct {
     page_tokens: u32,
 };
 
+pub const DraftKv = lanes.config.DraftKv;
+
 /// What the engine serves, fixed once it has loaded.
 pub const Info = struct {
+    draft_kv: ?DraftKv = null,
     /// The loaded world; multi-rank engines override the local engine's one before publication.
     benchmark_ranks: ?u32 = 1,
     /// Frozen public startup inventory, owned by the engine; never invokes an HTTP-thread collective.
@@ -118,6 +138,8 @@ pub const Info = struct {
     speech: ?SpeechInfo = null,
     /// The engine serves one picture a request through `submit_image`; null: no image capability.
     image: ?ImageInfo = null,
+    /// The engine serves one clip a request through `submit_video`; null: no video capability.
+    video: ?VideoInfo = null,
     lanes: u32 = 1,
     /// Server preflight prompt-plus-reply limit (0: the engine owns admission).
     context_window: u32 = 0,
@@ -138,6 +160,8 @@ pub const Info = struct {
     thinking_applicable: bool = false, // server-set from the tokenizer (Server.init): the thinking close marker is one token
     /// The engine stops the reply after the think block at Request.answer_max (every lane engine: Info.ofLanes).
     answer_limit: bool = false,
+    /// Accepted-path pocket activity is reported once per completed external request, with no extra forward.
+    pocket_usage: bool = false,
     structures: bool = false,
     /// Requests may ask for ``logprobs`` (the engine's lanes give the target's rows).
     logprobs: bool = false,
@@ -163,6 +187,8 @@ pub const Info = struct {
     cuda_pool_after_warmup: ?CudaPoolSizing = null,
     /// A prompt-only request (max_tokens 0) keeps its end state: the server prefills each reply for the next turn.
     warm_turns: bool = false,
+    /// Where grammar requests keep prompt states: shared, or their own (the server then skips their warm passes).
+    structured_states: enum { shared, own } = .shared,
     /// The engine decodes plain whatever a request asks: no drafter loaded, or this chip is faster plain.
     plain_only: bool = false,
     /// Available proposals, independent of a request's choice to use them.
@@ -181,11 +207,15 @@ pub const Info = struct {
     pictures: bool = false,
     /// Image input (--vision); null: text only.
     vision: ?Vision = null,
+    /// Audio input (a speech model's encoder); null: none.
+    audio: ?AudioOffer = null,
     ocr: ?ocr.Ocr = null, // OCR reader for /v1/ocr and /ocr; null: no OCR routes
     /// The engine decodes greedily only: the server refuses a request with a temperature before admitting it.
     greedy_only: bool = false,
     /// The learner reads conversation prompts at any length through taps.
     slide_conversations: bool = false,
+    /// Folded Memory Weights v3 is active for `--slide` (fast weight compilation & exact deletion).
+    folded_memory: bool = false,
     /// Whether a request's caches fit beside the running streams' now (null: a free lane does); else it waits in order.
     admit: ?Admit = null,
     /// A byte budget each request promises its caches from as it is admitted (null: none); never beside `admit`.
@@ -227,21 +257,16 @@ pub const Family = struct {
 /// The math an NVFP4 checkpoint runs: its own (FP4 rows into NVFP4 layers, FP8 into FP8 ones), or bf16 rows throughout.
 pub const Precision = enum { checkpoint, full };
 
+/// Where a supported CUDA family's input embedding rows live while serving.
+pub const EmbeddingResidency = enum { auto, device, host };
+
 /// Which of --tp and --rank the command line named (a CUDA family's rank aliases fill the rest).
 pub const Given = struct { tp: bool = false, rank: bool = false };
 
 /// What a server asks of the engine it opens: the checkpoint, and the serve flags an engine reads.
 pub const Open = struct {
     pub const slideRefusal = @import("engine_slide.zig").refusal;
-    pub fn fsrRefusal(o: Open, backend: []const u8) ?[]const u8 {
-        if (o.ssd_experts_gib == null and !o.ple_on_ssd and o.fsr_trace == null) return null;
-        if (!std.mem.eql(u8, backend, "metal") or !std.mem.eql(u8, o.model_type, "qwen4_exp"))
-            return "--ssd-experts, --ple-on-ssd and --fsr-route-trace require Flash Next (qwen4_exp) on Metal";
-        if (o.speed_up != null) return "FSR SSD residency requires one Metal device; --speed-up is unsupported";
-        if (o.ssd_experts_gib) |g| if (!std.math.isFinite(g) or g <= 0 or g >= 0x1p33)
-            return "--ssd-experts requires a positive finite GiB budget below 2^33";
-        return null;
-    }
+    pub const fsrRefusal = @import("engine_fsr.zig").refusal;
     dir: []const u8,
     model_type: []const u8,
     context: ?i64 = null,
@@ -262,6 +287,8 @@ pub const Open = struct {
     rope_yarn: ?f64 = null, // --rope-yarn: YaRN over the checkpoint's trained window; families without it refuse
     /// --record: each stream's committed rows and tapped features written under this folder, for drafter training.
     record: ?[]const u8 = null,
+    /// --glp: the control vector the engine applies to the residual stream (null: none).
+    glp: ?glp.Glp = null,
     speed_up: ?[]const u8 = null,
     prompt_cache_gib: ?f64 = null,
     prompt_cache_over_cap: bool = false,
@@ -282,6 +309,7 @@ pub const Open = struct {
     spill: prompt_cache.rows.Spill = .off,
     /// --slide: Sliding Weights learns into the served weights, live (off: learn requests are refused).
     slide: bool = false,
+    slide_forget: bool = false,
     /// --recall: the server attaches Recall's record once the engine loads; an engine that reads none refuses first.
     recall: bool = false,
     kv8: bool = false, // --kv-cache fp8: e4m3 attention caches, an fp32 scale a row (families whose Options take kv8)
@@ -291,6 +319,8 @@ pub const Open = struct {
     segments: ?u32 = null,
     /// --precision (CUDA): an NVFP4 checkpoint's math, NVIDIA's own or full precision; null: the family's default.
     precision: ?Precision = null,
+    /// --embedding-residency: where supported CUDA families keep input embedding rows.
+    embedding_residency: ?EmbeddingResidency = null,
     /// --mtp-drafts and --mtp-confidence; null: the engine's defaults.
     mtp_drafts: ?u32 = null,
     mtp_confidence: ?f64 = null,
@@ -335,6 +365,7 @@ pub const HealthSource = @import("engine_status.zig").HealthSource;
 pub const Memory = @import("engine_status.zig").Memory;
 pub const MemorySource = @import("engine_status.zig").MemorySource;
 pub const Status = @import("engine_status.zig").Status;
+pub const retained_backing = &@import("engine_status.zig").retained_backing;
 
 pub const SubmitError = error{ Closed, Busy, InvalidSpans, Stale, InvalidRequest, MemoryPressure }; // Stale: put-back has not reached the device
 
@@ -361,6 +392,11 @@ pub const LearnSink = @import("learning_api.zig").LearnSink;
 pub const LearnError = @import("learning_api.zig").LearnError;
 pub const Learner = @import("learning_api.zig").Learner;
 pub const pocket_audit = @import("pocket_audit.zig");
+pub const memory_api = @import("memory_api.zig");
+pub const MemoryOp = memory_api.MemoryOp;
+pub const MemoryResult = memory_api.MemoryResult;
+pub const MemoryController = memory_api.MemoryController;
+pub const MemorySnapHandle = memory_api.SnapHandle;
 
 pub const Engine = struct {
     ctx: *anyopaque,
@@ -371,6 +407,8 @@ pub const Engine = struct {
         submit: *const fn (ctx: *anyopaque, id: Id, request: *const Request, sink: Sink) SubmitError!void,
         submit_speech: ?*const fn (*anyopaque, Id, *const SpeechRequest, Sink) SpeechSubmitError!void = null,
         submit_image: ?*const fn (*anyopaque, Id, *const ImageRequest, Sink) ImageSubmitError!void = null,
+        /// One clip a request; a `finished` (cancelled) event follows an observer's false or `cancel`.
+        submit_video: ?*const fn (*anyopaque, Id, *const VideoRequest, Sink) VideoSubmitError!void = null,
         /// Ends a request between rounds; its ``finished`` (cancelled) still arrives. Unknown ids are ignored.
         cancel: *const fn (ctx: *anyopaque, id: Id) void,
         status: *const fn (ctx: *anyopaque, out: *Status, stream_tokens: []u32) void,
@@ -396,10 +434,15 @@ pub const Engine = struct {
         refusal: ?*const fn (ctx: *anyopaque, request: *const Request, out: []u8) ?[]const u8 = null,
         /// A reference WAV file's codec rows in `gpa`, on the speech engine's own thread; null: it encodes no voices.
         encode_voice: ?*const fn (ctx: *anyopaque, gpa: Allocator, wav: []const u8) EncodeVoiceError![][10]i32 = null,
+        /// Folded Memory Weights v3 synchronous op on the engine thread; null when not attached.
+        memory_op: ?*const fn (ctx: *anyopaque, op: *const MemoryOp) MemoryResult = null,
     };
 
     pub fn info(e: Engine) Info {
-        return e.vtable.info(e.ctx);
+        var out = e.vtable.info(e.ctx);
+        // A video advertisement is real only for a serving engine with usable bounds.
+        if (out.video) |v| out.video = v.advertised(e.vtable.submit_video != null);
+        return out;
     }
     pub fn submit(e: Engine, id: Id, request: *const Request, sink: Sink) SubmitError!void {
         try @import("cache_modes.zig").validate(request.decode_spans);
@@ -423,6 +466,13 @@ pub const Engine = struct {
     /// The image hook, or Unsupported when this engine serves no picture.
     pub fn submitImage(e: Engine, id: Id, request: *const ImageRequest, sink: Sink) ImageSubmitError!void {
         const f = e.vtable.submit_image orelse return error.Unsupported;
+        return f(e.ctx, id, request, sink);
+    }
+    /// The video hook with the engine's stated bounds enforced, or Unsupported when it serves no usable video.
+    pub fn submitVideo(e: Engine, id: Id, request: *const VideoRequest, sink: Sink) VideoSubmitError!void {
+        const f = e.vtable.submit_video orelse return error.Unsupported;
+        const bounds = e.info().video orelse return error.Unsupported;
+        bounds.admit(request) catch return error.InvalidRequest;
         return f(e.ctx, id, request, sink);
     }
     pub fn cancel(e: Engine, id: Id) void {
@@ -480,6 +530,12 @@ pub const Engine = struct {
         const f = e.vtable.refusal orelse return null;
         return f(e.ctx, request, out);
     }
+
+    /// Folded Memory Weights v3 engine-thread op (init/teach_chunk/save/forget/clear/stats).
+    pub fn memoryOp(e: Engine, op: *const MemoryOp) MemoryResult {
+        const f = e.vtable.memory_op orelse return .{ .err = "folded memory weights are not supported by this engine" };
+        return f(e.ctx, op);
+    }
 };
 
 /// A backend's own driver for a lone greedy stream (the GPU round), which LaneHost runs while the stream is alone.
@@ -489,6 +545,8 @@ pub const LoneHooks = @import("engine_lone.zig").LoneHooks;
 
 /// The lane core served to the HTTP threads (lane_host.zig).
 pub const LaneHost = @import("lane_host.zig").LaneHost;
+/// Whether a server builds a folded-memory holder: only with --slide (lane_host_memory.zig).
+pub const memoryWanted = @import("lane_host_memory.zig").wanted;
 /// TENSORFOLD_PREFILL_* values the lane host would misread, refused at serve start (lane_host_env.zig).
 pub const prefill_env = @import("lane_host_env.zig");
 /// An opt-in family round planner for the lane host, in place of its `prefill_step` chunks (lane_rounds.zig).
@@ -506,6 +564,8 @@ pub const prompt_imprint = @import("prompt_imprint.zig");
 pub const prompt_learn = @import("prompt_learn.zig");
 /// A question about a conversation's kept states, in RAM and on disk (rows_ask.zig).
 pub const ImprintAsk = @import("rows_ask.zig").Ask;
+/// #2349: a handover bundle's seal and check (the CUDA gate writes and reads one across processes).
+pub const handover_bundle = @import("handover_bundle.zig");
 pub const ImprintOp = @import("rows_ask.zig").Op;
 pub const ImprintClaim = @import("rows_ask.zig").Claim;
 pub const ImprintDisk = @import("rows_ask.zig").Disk;

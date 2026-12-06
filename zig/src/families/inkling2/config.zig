@@ -7,6 +7,13 @@ pub const max_layers = 128;
 /// The most scheduled layer visits the visit-plan table holds.
 pub const max_visits = max_layers * 8;
 
+/// The attention kernels' fixed widths (attention.cu and the Metal attention shaders).
+pub const head_dim = 128;
+pub const d_rel = 16;
+
+/// The most finished attention-residual blocks a residual mix reads (ops.cu and loop_math.cu; Small makes 8, Mini 4).
+pub const max_blocks = 8;
+
 /// Every sixth layer attends over the whole context; the reference derives its layer types the same way.
 pub const global_every = 6;
 
@@ -116,7 +123,11 @@ pub const Vision = struct {
     mlp_ratio: u32,
     proj_hidden: u32,
     text_hidden: u32,
+    eps: f32, // layer_norm_eps
 };
+
+/// Checkpoint quantization declared by config.json: official ModelOpt NVFP4 or an EXL3 pack.
+pub const Quant = enum { modelopt_nvfp4, exl3_kortexa_v1, exl3_mini_v1 };
 
 pub const Config = struct {
     text: Text,
@@ -124,6 +135,7 @@ pub const Config = struct {
     mtp: ?Mtp,
     eos: u32,
     image_token: u32,
+    quant: Quant = .modelopt_nvfp4,
 };
 
 fn get(o: std.json.ObjectMap, key: []const u8, why: *Why) !std.json.Value {
@@ -195,6 +207,10 @@ fn heads(o: std.json.ObjectMap, prefix: []const u8, why: *Why) !Heads {
     if (q % kv != 0) {
         why.set("{d} query heads do not split over {d} key/value heads", .{ q, kv });
         return error.Layout;
+    }
+    if (dim != head_dim) {
+        why.set("{s}head_dim {d} is not {d}, the attention kernels' width", .{ prefix, dim, head_dim });
+        return error.Unsupported;
     }
     return .{ .q = q, .kv = kv, .dim = dim };
 }
@@ -277,6 +293,15 @@ fn parseText(o: std.json.ObjectMap, why: *Why) !Text {
         why.set("n_layers_per_attn_res_block {d} is past num_hidden_layers {d}", .{ t.block, t.layers });
         return error.Layout;
     }
+    if (std.math.divCeil(u32, t.layers, t.block) catch unreachable > max_blocks) {
+        why.set("n_layers_per_attn_res_block {d} splits {d} layers into more than the residual mixes' {d} blocks", .{ t.block, t.layers, max_blocks });
+        return error.Layout;
+    }
+    if (t.d_rel != d_rel) {
+        why.set("d_rel {d} is not {d}, the attention kernels' width", .{ t.d_rel, d_rel });
+        return error.Unsupported;
+    }
+
     if (try int(o, "sconv_kernel_size", why) != conv_taps) {
         why.set("sconv_kernel_size must be {d}: the checkpoint's published short convolutions", .{conv_taps});
         return error.Unsupported;
@@ -333,6 +358,7 @@ fn parseVision(o: std.json.ObjectMap, text_hidden: u32, why: *Why) !Vision {
         return error.Layout;
     }
     v.mlp_ratio = @intFromFloat(ratio);
+    v.eps = if (o.contains("layer_norm_eps")) try float(o, "layer_norm_eps", why) else 1e-5;
     try fixed(o, "projector_bias", false, why);
     return v;
 }
@@ -374,19 +400,40 @@ fn parseMtp(o: std.json.ObjectMap, t: *const Text, why: *Why) !Mtp {
     return m;
 }
 
-/// A quantization_config in config.json must be ModelOpt NVFP4, which the experts' header dtype refines per layer.
-fn quantization(o: std.json.ObjectMap, why: *Why) !void {
-    const v = o.get("quantization_config") orelse return;
+/// Quantization in config.json must be ModelOpt NVFP4 or, on Inkling 2 Small, kortexa-inkling2-exl3-v1.
+fn quantization(o: std.json.ObjectMap, small: bool, why: *Why) !Quant {
+    const v = o.get("quantization_config") orelse return .modelopt_nvfp4;
     const q = if (v == .object) v.object else {
         why.set("quantization_config is not an object", .{});
         return error.Quant;
     };
-    const ok = std.ascii.eqlIgnoreCase(text(q, "quant_method") orelse "", "modelopt") and
+    const method = text(q, "quant_method") orelse "";
+    if (std.ascii.eqlIgnoreCase(method, "exl3")) {
+        const fmt = text(q, "format") orelse "";
+        if (std.mem.eql(u8, fmt, "kortexa-inkling2-exl3-v1")) {
+            if (!small) {
+                why.set("quantization_config: kortexa-inkling2-exl3-v1 is admitted for Inkling 2 Small only", .{});
+                return error.Quant;
+            }
+            return .exl3_kortexa_v1;
+        }
+        if (!small and (fmt.len == 0 or std.mem.eql(u8, fmt, "inkling2-mini-exl3-v1") or std.mem.eql(u8, fmt, "inkling2-mini-exl3-v2"))) {
+            return .exl3_mini_v1;
+        }
+        if (!small) {
+            why.set("quantization_config: Inkling 2 Mini EXL3 format must be inkling2-mini-exl3-v1 or inkling2-mini-exl3-v2", .{});
+            return error.Quant;
+        }
+        why.set("quantization_config: EXL3 format must be kortexa-inkling2-exl3-v1", .{});
+        return error.Quant;
+    }
+    const ok = std.ascii.eqlIgnoreCase(method, "modelopt") and
         std.ascii.eqlIgnoreCase(text(q, "quant_algo") orelse "", "NVFP4");
     if (!ok) {
         why.set("quantization_config: the loader reads ModelOpt NVFP4 experts (MXFP8 layers follow from their tensors)", .{});
         return error.Quant;
     }
+    return .modelopt_nvfp4;
 }
 
 /// config.json as the reference (configuration_inkling2.py) and the checkpoint read it; a refusal is in `why`.
@@ -412,7 +459,7 @@ pub fn parse(gpa: std.mem.Allocator, json: []const u8, why: *Why) !Config {
         return error.NotInkling2;
     }
     try fixed(o, "tie_word_embeddings", false, why);
-    try quantization(o, why);
+    const quant = try quantization(o, small, why);
     const t = try parseText(try object(o, "text_config", why), why);
     if (looped and t.loop == null) {
         why.set("inkling2_loop requires text_config.loop_config", .{});
@@ -435,5 +482,6 @@ pub fn parse(gpa: std.mem.Allocator, json: []const u8, why: *Why) !Config {
         .mtp = mtp,
         .eos = eos,
         .image_token = image,
+        .quant = quant,
     };
 }

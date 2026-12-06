@@ -1,7 +1,6 @@
 //! The 27B lane backend's slots: a stream's prompt into its slot, slot 0's hand-over and a lone stream's serial loop.
 const std = @import("std");
 const mtl = @import("metal");
-const api = @import("engine_api");
 const tf = @import("tensorfold");
 const q = tf.qwen27;
 const lanes = tf.lanes;
@@ -11,10 +10,8 @@ const resume_rules = @import("qwen27_resume.zig");
 const Metal = lb.Metal;
 const Ring = q.tap_ring.Ring;
 const Context = q.dflash.runtime_model.Context;
-
 /// A prompt pass under way in `slot`: where its next chunk starts, where its restore ended, and its encoded images.
 pub const Fill = struct { slot: u32, at: usize, from: usize, images: ?q.image_rows.Images, checkpoint: u32 = 0, rewind: u32 = 0 }; // rewind: slot 0's point
-
 /// A stream's prompt into `slot`, from its kept state: chunks cut as a fresh pass cuts, decoded spans as decoded.
 pub fn prefill(b: *Metal, s: *lanes.Stream, slot: u32) !void {
     var f = try opening(b, s, slot);
@@ -24,7 +21,6 @@ pub fn prefill(b: *Metal, s: *lanes.Stream, slot: u32) !void {
         return err;
     })) {}
 }
-
 /// A prompt pass begins in `slot`: its kept state restored and its images encoded (one image prompt fills at a time).
 pub fn opening(b: *Metal, s: *lanes.Stream, slot: u32) !Fill {
     const ids = s.prompt();
@@ -59,13 +55,13 @@ pub fn opening(b: *Metal, s: *lanes.Stream, slot: u32) !Fill {
                 try clearContext(b, slot);
             }
         } else s.reuse_failed = true;
+        if (s.reuse_failed) try lanes.memory_restore.refuseFallback(s); // never a placeholder row as text
     };
     s.fill_at.store(@intCast(at), .monotonic); // what the restore kept: 0 when it failed
     const encoded = if (b.vision) |v| try images.encode(v, b.runner.model.queue, s, slot) else null;
     if (encoded != null) b.image_fill = s; // the vision rows are this pass's until it closes
     return .{ .slot = slot, .at = at, .from = at, .images = encoded, .checkpoint = resume_rules.cachePoint(slot == 0 and slotResume(b) and plain(s) and s.max_new > 0 and s.reuse.hook != null and b.checkpoint_hook != null, at, b.chunk, ids.len, s.history_len, s.reuse.marks, s.chunks, s.decode_spans), .rewind = rewindPoint(b, s, slot, at, replay) };
 }
-
 /// The pass is over (done, failed or cancelled): its images' rows are free for the next image prompt.
 pub fn closing(b: *Metal, s: *const lanes.Stream) void {
     if (b.image_fill == s) b.image_fill = null;
@@ -139,6 +135,7 @@ pub fn chunk(b: *Metal, s: *lanes.Stream, f: *Fill, _: u32) !bool {
         const session = q.session.Session{ .runner = b.runner, .slot = slot };
         if (decoded) try session.decodeChunk(part, last) else try session.promptChunk(part, last);
         if (b.ringOf(slot)) |g| try ringChunk(b, g, part.len);
+        try @import("sensenova_features.zig").recordChunk(b, s, slot, at, part.len, last);
     }
     charge(b, s, before);
     lanes.prefill_widths.completed(b.gpa, s, part.len);
@@ -242,7 +239,7 @@ fn slotResume(b: *const Metal) bool {
 
 /// A stream the prompt cache would look up: no images, no prompt logprobs (they start at 0), taught rows.
 fn plain(s: *const lanes.Stream) bool {
-    return s.images.len == 0 and s.prompt_logprobs == null and !s.untaught and s.embedding == null and resume_rules.plain(s.cache_salt);
+    return s.images.len == 0 and s.prompt_logprobs == null and !s.untaught and !s.memory_active and s.embedding == null and resume_rules.plain(s.cache_salt);
 }
 
 /// Whether the cache keeps the state at the end of `s`'s prompt (a background pass's: the cache planned that mark).
@@ -537,7 +534,7 @@ fn copyRows() !u32 {
 }
 
 /// A lone greedy stream on the DFlash2 serial loop in slot 0 until it ends (false) or the lane core adopts it (true).
-pub fn lone(b: *Metal, s: *lanes.Stream, hooks: api.LoneHooks) !bool {
+pub fn lone(b: *Metal, s: *lanes.Stream, hooks: @import("engine_api").LoneHooks) !bool {
     const d = b.draft orelse return error.DraftNotAttached;
     if (s.sampling != null) return error.GreedyDraftsOnly;
     if (b.owners[0] != null) return error.StreamBusy;
@@ -572,6 +569,10 @@ pub fn lone(b: *Metal, s: *lanes.Stream, hooks: api.LoneHooks) !bool {
         defer mtl.pass_metrics.end();
         const extend: ?q.dflash.generation.Extender = if (extra > 0) .{ .ptr = &copies, .call = Copies.call } else null;
         if (b.draft_block.enabled) try g.draft.setTreeBlock(b.draft_block.rows(@intFromPtr(s)));
+        if (b.phase_trace != null) {
+            g.phase_stream = @intFromPtr(s);
+            g.phase_turn = s.rounds;
+        }
         const result = if (b.serial_copy_match == 24 and @import("qwen27_window.zig").serialTail(b.tensor_units, b.window))
             try g.runRoundTail(room, @min(b.nodes, 15), s.eos, true, extend, extra)
         else
