@@ -4,6 +4,7 @@ test {
     _ = @import("pull_repair_test.zig");
     _ = @import("pull_cache_dir_test.zig");
     _ = @import("pull_kp50_test.zig");
+    _ = @import("pull_progress.zig");
     _ = @import("pull_kp50_containment_test.zig");
     _ = @import("sys").credential;
 }
